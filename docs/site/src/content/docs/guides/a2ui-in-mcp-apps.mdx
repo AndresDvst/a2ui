@@ -526,9 +526,15 @@ return types.CallToolResult(
 )
 ```
 
-### Configure Content Security Policy, theming, and tool names
+### Configure Content Security Policy, images, theming, and tool names
 
-MCP Apps iframes default to `default-src 'none'` with inline `<script>` and `<style>` tags plus `data:` and `blob:` media. Add `csp.resourceDomains` when components load HTTPS images, media, or external font stylesheets (for example, `https://fonts.googleapis.com` and `https://fonts.gstatic.com` if you use the Basic Catalog `Icon` font rather than inline SVG icons), or `csp.connectDomains` for network requests. `createA2uiApp` also accepts optional `resourceUri` (default: `'ui://a2ui/app.html'`), `resourceName` (default: `'A2UI app'`), and `prefersBorder` (default: host decides):
+MCP Apps iframes default to `default-src 'none'` with inline `<script>` and `<style>` tags plus `data:` and `blob:` media. Wildcard origins such as `https:` are dropped by compliant hosts, so choose one of three image strategies depending on where your images live:
+
+- **Known domain CDN (`csp.resourceDomains`)**: For domain servers backed by a predictable image host, allowlist those explicit origins on `createA2uiApp` (also used for external font stylesheets such as `https://fonts.googleapis.com` and `https://fonts.gstatic.com` if you use the Basic Catalog `Icon` font rather than inline SVG icons).
+- **Bundled static assets**: Import `.webp`, `.png`, `.jpg`, or `.svg` assets inside your custom catalog components and let `a2ui-embed build` inline them as `data:` URIs in `dist/a2ui-app.html` with zero network requests and zero CSP changes.
+- **Server-side `data:` URI hydration (`transformMessages`)**: For pass-through renderers or arbitrary external product images where origins cannot be known ahead of time, pass a `transformMessages` hook to `registerExpressTools` that fetches and downscales images on the MCP server (with SSRF checks) and inlines `data:` URIs into **component props** rather than `dataModel` so `sendDataModel` context stays below its 16 KiB limit.
+
+`createA2uiApp` also accepts optional `csp.connectDomains`, `resourceUri` (default: `'ui://a2ui/app.html'`), `resourceName` (default: `'A2UI app'`), and `prefersBorder` (default: host decides):
 
 ```typescript
 const app = createA2uiApp(server, {
