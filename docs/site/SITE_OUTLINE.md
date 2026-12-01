@@ -372,7 +372,7 @@ _(Where `<ver>` is `v1.0` or `v0.9.1`.)_
 
 #### A2UI Dynamic Rendering within MCP Applications (`/guides/a2ui-in-mcp-apps/`) [P1]
 
-- Three-stage `@a2ui/embed` guide in [`src/content/docs/guides/a2ui-in-mcp-apps.mdx`](src/content/docs/guides/a2ui-in-mcp-apps.mdx) leading with Stage 2 hybrid domain servers (`a2ui-embed build`, single superset catalog, `dataRef` authoritative data handles, `registerExpressTools`, `app.action`, `app.followUp`, zero server-side LLM), followed by Stage 1 pass-through rendering (`@a2ui/mcp-renderer`), Stage 3 server-side agent composition (`@a2ui/agent`), `sendDataModel` model-context updates, optional fixed layouts, multi-language servers (`a2ui-agent-sdk`), and the `structuredContent.a2ui` contract, plus a pointer to [`samples/community/mcp/a2ui-in-mcpapps/`](../../samples/community/mcp/a2ui-in-mcpapps/).
+- Three-stage `@a2ui/embed` guide in [`src/content/docs/guides/a2ui-in-mcp-apps.mdx`](src/content/docs/guides/a2ui-in-mcp-apps.mdx) leading with Stage 2 backend-free domain rendering kits (`a2ui-embed build`, `registerExpressTools`, `allowSubmit`, companion skills, zero server-side LLM), followed by backend-connected graduation (`dataRef` authoritative handles, `app.action`, `app.followUp`), Stage 1 pass-through rendering (`@a2ui/mcp-renderer`), Stage 3 server-side agent composition (`@a2ui/agent`), `sendDataModel` model-context updates, optional fixed layouts, multi-language servers (`a2ui-agent-sdk`), strict-CSP image strategies (`transformMessages`), and the `structuredContent.a2ui` contract, plus a pointer to [`samples/community/mcp/a2ui-in-mcpapps/`](../../samples/community/mcp/a2ui-in-mcpapps/).
 
 <a id="authoring-universal-web-components"></a>
 
