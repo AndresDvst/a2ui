@@ -1,15 +1,25 @@
 ---
 title: 'Render A2UI Inside an MCP App'
-description: 'Package A2UI v1.0 catalogs into a single-file MCP App with @a2ui/embed and generate interactive surfaces per request with @a2ui/agent.'
+description: 'Package A2UI v1.0 catalogs into a single-file MCP App with @a2ui/embed so external MCP hosts can render interactive domain surfaces without native A2UI support.'
 ---
 
 import {Aside} from '@astrojs/starlight/components';
 
 export const baseUrl = import.meta.env.BASE_URL.replace(/\/$/, '');
 
-The `@a2ui/embed` library packages an A2UI v1.0 [renderer](../../concepts/glossary/#renderer) and your [catalogs](../../concepts/glossary/#catalog) into a single-file **[MCP App](https://modelcontextprotocol.io/extensions/apps/overview)** (`ui://` HTML resource with MIME type `text/html;profile=mcp-app`), so any [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) Apps host such as Claude Desktop or Antigravity displays interactive A2UI [surfaces](../../concepts/glossary/#surface) without adding A2UI code to the host.
+The `@a2ui/embed` library packages an A2UI v1.0 [renderer](../../concepts/glossary/#renderer) and your [catalogs](../../concepts/glossary/#catalog) into a single-file **[MCP App](https://modelcontextprotocol.io/extensions/apps/overview)** (`ui://` HTML resource with MIME type `text/html;profile=mcp-app`), so external [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) Apps hosts such as Claude Desktop, Antigravity, or VS Code display interactive A2UI [surfaces](../../concepts/glossary/#surface) without adding A2UI code to the host. If you own and control the host application, integrate an A2UI [Renderer SDK](../../concepts/sdks/#renderer-sdk) natively instead of embedding an iframe.
 
-Pair `@a2ui/embed` with [`@a2ui/agent`](../../concepts/sdks/#agent-sdk) so a language model composes the component layout for each tool call while your server supplies verified domain records and validates the messages before returning them in `structuredContent.a2ui`. Each tool puts only a short text summary in `content` for the outer host model, keeping UI markup out of its context window while routing button clicks and form edits back to your server.
+## Choose an adoption stage
+
+All three stages share the same `@a2ui/embed` iframe runtime, `a2ui-embed build` CLI, and `structuredContent.a2ui` contract, differing only in who authors the [A2UI Express](../../concepts/inference-formats/) layout and who owns the component catalog:
+
+| Stage                       | Packages                                  | Who authors A2UI  | Catalog                                                         | Server LLM needed | Best fit                                                                                                                                                  |
+| :-------------------------- | :---------------------------------------- | :---------------- | :-------------------------------------------------------------- | :---------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Try: Pass-through renderer  | `@a2ui/mcp-renderer`                      | Host model        | Prebuilt Basic + Essentials superset (swappable via `--config`) | No                | Adding interactive cards on top of everyday chat or existing headless MCP servers with zero server code.                                                  |
+| Build: Hybrid domain server | `@a2ui/embed` + `@a2ui/embed/mcp/express` | Host model        | Your domain catalog                                             | No                | Domain MCP servers and plugins that ship custom widgets, authoritative `dataRef` records, and server `app.action` handlers without running a backend LLM. |
+| Graduate: Server-side agent | `@a2ui/embed/mcp/server` + `@a2ui/agent`  | Server-side agent | Your domain catalog                                             | Yes               | Hosted 1P or SaaS MCP servers that already run a backend agent, need single-turn latency, and keep A2UI invisible to the host model.                      |
+
+The core walkthrough below builds a **Stage 2 hybrid domain server**, where your MCP server supplies domain components, verified records, and stateful actions while the outer host model composes each layout in A2UI Express. See [Try or preview with `@a2ui/mcp-renderer`](#try-or-preview-with-a2uimcp-renderer) for Stage 1 and [Compose surfaces with a server-side agent](#compose-surfaces-with-a-server-side-agent) for Stage 3.
 
 <Aside type="tip" title="Choosing an MCP integration pattern">
   See the [MCP Integration Overview](../mcp-overview/) to compare all four MCP patterns. Use this
@@ -22,29 +32,59 @@ Pair `@a2ui/embed` with [`@a2ui/agent`](../../concepts/sdks/#agent-sdk) so a lan
 
 ## Step 1: Install dependencies
 
-In a Node.js TypeScript project (`"type": "module"`), install `@a2ui/embed`, `@a2ui/agent`, the A2UI web renderer, the MCP TypeScript SDK, and Zod:
+In a Node.js TypeScript project (`"type": "module"`), install `@a2ui/embed`, `@a2ui/agent`, the A2UI web renderer, the MCP TypeScript SDK, and Zod. No LLM provider SDK or API key is required on the server:
 
 ```bash
 npm install @a2ui/embed @a2ui/agent @a2ui/web_core @a2ui/lit lit @modelcontextprotocol/sdk zod
 ```
 
-`@a2ui/embed` provides the server helper (`@a2ui/embed/mcp/server`), the iframe runtime (`@a2ui/embed/mcp`), the single-file HTML builder (`@a2ui/embed/build`), and the versioned wire contract (`@a2ui/embed/contract`). It includes `@a2ui/markdown-it` out of the box so Basic Catalog body `Text` components render sanitized Markdown without extra setup. `@a2ui/agent` generates catalog-aware system prompts and compiles model output in [A2UI Express](../../concepts/inference-formats/) into A2UI v1.0 wire messages.
+`@a2ui/embed` exports five entry points: `@a2ui/embed/build` for the single-file HTML builder, `@a2ui/embed/mcp/server` for serving resources and actions, `@a2ui/embed/mcp/express` for compiling host-authored A2UI Express, `@a2ui/embed/mcp` for the iframe runtime, and `@a2ui/embed/contract` for the wire schema. `@a2ui/agent` generates catalog-aware Express guides and compiles host-authored Express into A2UI v1.0 messages.
 
-## Step 2: Configure and build the app HTML
+## Step 2: Define a domain catalog and build the app HTML
 
-Declare which catalogs to inline into the MCP App bundle in `a2ui-embed.config.ts` next to `package.json`:
+Author your domain Web Components (see [Authoring Universal Web Components](../authoring-universal-components/) and [How to Define a Catalog](../defining-a-catalog/)) and bundle them into a catalog with authoring instructions.
+
+When a domain catalog only needs custom widgets, list those components alone to keep the host model's guide compact. When you also want Basic Catalog primitives (`Card`, `Column`, `Text`, `Button`, `Slider`) and built-in functions (`formatString`, `formatNumber`, `formatCurrency`), combine them into a single superset catalog so built-in functions work inside every component without cross-catalog function references:
+
+```typescript
+// src/release_catalog.ts
+import {BasicCatalogThemeSchema, basicCatalog} from '@a2ui/web_core/catalogs/basic/v1';
+import type {WebComponentImplementation} from '@a2ui/web_core/universal';
+import {Catalog} from '@a2ui/web_core/v1_0';
+
+import {ApprovalGauge} from './approval_gauge.js';
+
+export const RELEASE_CATALOG_ID = 'https://example.com/catalogs/release/v1/catalog.json';
+
+export const releaseCatalog = new Catalog<WebComponentImplementation>(
+  RELEASE_CATALOG_ID,
+  '1.0',
+  [...basicCatalog.components.values(), ApprovalGauge],
+  [...basicCatalog.functions.values()],
+  {
+    themeSchema: BasicCatalogThemeSchema,
+    defs: basicCatalog.defs,
+    instructions:
+      'Use ApprovalGauge for sign-off progress and bind release fields to $/release instead of copying values.',
+  },
+);
+```
+
+Declare the catalog in `a2ui-embed.config.ts` next to `package.json`:
 
 ```typescript
 // a2ui-embed.config.ts
-import {basicCatalog, defineConfig} from '@a2ui/embed/build';
+import {defineConfig} from '@a2ui/embed/build';
+
+import {releaseCatalog} from './src/release_catalog.js';
 
 export default defineConfig({
-  catalogs: [basicCatalog],
+  catalogs: [releaseCatalog],
   output: 'dist/a2ui-app.html',
+  title: 'Release Tracker', // Optional (default: 'A2UI app')
+  markdown: true, // Optional (default: true; set false to trim ~150 KiB when plain text suffices)
 });
 ```
-
-You can also pass optional settings such as `title` (default: `'A2UI app'`), `renderer` (default: `'lit'`), or `markdown: false` (default: `true`; disabling Markdown trims roughly 150 KiB from the bundle when surfaces display plain text only).
 
 Run the builder before starting your server:
 
@@ -54,94 +94,96 @@ npx a2ui-embed build
 
 The command writes two files relative to `a2ui-embed.config.ts`:
 
-- `dist/a2ui-app.html`, a self-contained HTML file with the Lit renderer, `basicCatalog`, and Markdown support inlined so the app makes no network requests under the default MCP Apps Content Security Policy.
-- `dist/a2ui-app.catalog.json`, the JSON Schemas, `protocolVersion`, and optional `instructions` of your bundled catalogs keyed by catalog ID, used by `@a2ui/embed` for validation and by `@a2ui/agent` to load custom catalogs without importing browser component code.
+- `dist/a2ui-app.html`, a self-contained HTML file with the Lit renderer, your catalog, and optional `@a2ui/markdown-it` support inlined so the app makes no network requests under the default MCP Apps Content Security Policy.
+- `dist/a2ui-app.catalog.json`, the JSON Schemas, `protocolVersion`, and optional `instructions` of your bundled catalogs keyed by catalog ID, used by `@a2ui/embed` for validation and by `@a2ui/embed/mcp/express` to generate guides and compile Express in Node.js without importing browser component code.
 
-## Step 3: Build the `@a2ui/agent` surface composer
+Keep two rules in mind when building catalogs with `a2ui-embed build`:
 
-On each tool call, your server asks a model to pick the components that fit the user's request rather than hardcoding a single layout. `@a2ui/agent` turns your catalog and registered server actions into a system prompt (`processor.promptSnippet`) and compiles the model's `<a2ui>` Express block into A2UI v1.0 messages (`processor.parseResponse`).
+- Component `id` values, function names, and function argument names in A2UI v1.0 must be valid Unicode UAX #31 identifiers (`approval_gauge`, not `approval-gauge`), whereas browser custom element tag names require a hyphen (`release-approval-gauge`).
+- `a2ui-embed build` evaluates `a2ui-embed.config.ts` in Node.js to emit `dist/a2ui-app.catalog.json` and bundles the same module graph for the browser. Keep DOM globals (`document`, `window`) inside component lifecycle or `render()` methods, and keep Node-only imports (`node:fs`) out of config and catalog modules.
 
-Three practices keep generated surfaces reliable inside an MCP App:
+## Step 3: Add domain data tools with `dataRef` handles
 
-- Append `app.describeActions()` to `catalog.instructions` with `copyWith` so the model only binds interactive controls to event names your server handles, instead of inventing unregistered events such as `Event("click")`.
-- Instruct the model to start each block with `surface("release_card", sendDataModel=true)` so `@a2ui/embed` stays in sync with host model context when the user edits bound inputs.
-- Append a server-owned `updateDataModel` message with your verified domain records so numbers, statuses, and URLs come directly from your backend while the model controls the layout and copy.
+In a hybrid domain server, the host model fetches authoritative data through normal plain-text MCP tools, then passes an opaque `dataRef` handle to the render tool. Because the server resolves `dataRef` and merges those records directly into the surface [Data Model](../../concepts/data-binding/), numbers, statuses, and URLs come from your backend and cannot be altered or omitted by the host model.
 
-Create `src/composer.ts` (`callModel` represents your application's LLM call):
+Create `src/data_refs.ts` to store session handles (`./releases.js` represents your application's own domain logic):
 
 ```typescript
-// src/composer.ts
-import {A2uiGenerator, CatalogConfig} from '@a2ui/agent';
-import {basicCatalog, type AgentToRendererMessage} from '@a2ui/web_core/v1_0';
+// src/data_refs.ts
+import type {ExpressDataRefResult} from '@a2ui/embed/mcp/express';
 
-export function createReleaseComposer(
-  actionInstructions: string,
-  callModel: (systemPrompt: string, userPrompt: string) => Promise<string>,
-) {
-  const catalog = basicCatalog.copyWith({
-    instructions: [
-      basicCatalog.instructions,
-      actionInstructions,
-      'Start <a2ui> with surface("release_card", sendDataModel=true) and bind release fields to $/release.',
-    ]
-      .filter(Boolean)
-      .join('\n\n'),
-  });
+import {getRelease} from './releases.js';
 
-  const processor = new A2uiGenerator([new CatalogConfig(catalog)]).createProcessor({
-    '1.0': {supportedCatalogIds: [basicCatalog.id]},
-  });
+const releaseRefs = new Map<string, string>();
+let nextId = 1;
 
-  return async (
-    prompt: string,
-    releaseData: Record<string, unknown>,
-  ): Promise<AgentToRendererMessage[]> => {
-    // Optional: retry by feeding parseResponse() or app.validate() errors back to the model.
-    const raw = await callModel(processor.promptSnippet, prompt);
-    const compiled = processor
-      .parseResponse(raw)
-      .flatMap(part => (part.type === 'a2ui' ? part.a2ui : []));
+export function createReleaseRef(service: string): string {
+  const ref = `rel_${nextId++}`;
+  releaseRefs.set(ref, service);
+  return ref;
+}
 
-    return [
-      ...compiled,
-      {
-        version: '1.0',
-        updateDataModel: {surfaceId: 'release_card', path: '/release', value: releaseData},
-      },
-    ];
+export async function resolveReleaseRef(
+  dataRef: string,
+): Promise<ExpressDataRefResult | undefined> {
+  const service = releaseRefs.get(dataRef);
+  if (!service) return undefined;
+  const state = await getRelease(service);
+  return {
+    data: {release: {service, ...state}, selectedTab: 'overview'},
+    editableKeys: ['selectedTab'], // Optional: keys the host model may initialize in Express
   };
 }
 ```
 
-## Step 4: Register actions, follow-ups, and tools
+## Step 4: Register actions and Express rendering tools
 
-Call `createA2uiApp` on your `McpServer` to serve `dist/a2ui-app.html` as the `ui://a2ui/app.html` resource and register each interaction path:
+Call `createA2uiApp` to serve `dist/a2ui-app.html` as `ui://a2ui/app.html`, register your stateful server actions and follow-ups, and call `registerExpressTools` from `@a2ui/embed/mcp/express`:
 
-- `app.action` handles in-place [actions](../../concepts/actions-and-functions/) routed through the app-only `a2ui_action` tool (`_meta.ui.visibility: ['app']`), validating `event.context` against `argsSchema` and returning targeted [`updateDataModel`](/specification/v1.0/schemas/#agent_to_renderer.json/$defs/UpdateDataModelMessage) or `updateComponents` updates without starting a model turn.
-- `app.followUp` turns a button click into a user chat message via `ui/message`. Each `{placeholder}` token in `template` is sanitized, truncated (default: `80` characters, configurable with `maxValueLength`), and JSON-quoted so untrusted values cannot inject instructions. Pass an optional `description` to document when the model should bind an action to the follow-up.
-- `app.describeActions()` returns a Markdown contract of every registered `action` and `followUp` (including descriptions and inferred `context` field types), or `''` when none are registered. Register actions and follow-ups before calling it so the composer sees every route.
-- `app.tool` links the tool to `ui://a2ui/app.html` and validates outgoing messages against `dist/a2ui-app.catalog.json` before returning them. Invalid messages return an MCP `isError: true` result naming the component ID, type, and property; omitting `a2ui` returns a text-only result and collapses the app frame to height `0`.
+- Plain data tools (`server.registerTool`) return a concise text summary, the `dataRef` handle, and the available `$/...` paths without mounting an iframe.
+- `app.action` handles in-place [actions](../../concepts/actions-and-functions/) routed through the app-only `a2ui_action` tool (`_meta.ui.visibility: ['app']`), validating `event.context` against `argsSchema` and returning targeted [`updateDataModel`](/specification/v1.0/schemas/#agent_to_renderer.json/$defs/UpdateDataModelMessage) updates without starting a new model turn.
+- `app.followUp` turns a button click into a user chat message via `ui/message`. Each `{placeholder}` token in `template` is sanitized, truncated (default: `80` characters, configurable with `maxValueLength`), and JSON-quoted so untrusted values cannot inject instructions.
+- `registerExpressTools` registers two tools automatically: a plain-text guide tool (`get_release_ui_guide`) returning your catalog signatures, `app.describeActions()`, and examples, and an MCP App render tool (`render_release_view`) that compiles host-authored Express, sets `sendDataModel: true`, merges authoritative `dataRef` data, validates every message against `dist/a2ui-app.catalog.json`, and returns actionable repair diagnostics on error.
 
-Create `src/server.ts` (`./releases.js` represents your application's own domain logic). Pass `new URL(..., import.meta.url)` rather than relative paths so the server finds `dist/` regardless of the working directory chosen by the MCP host; `createA2uiApp` re-reads `html` on every `resources/read` request so rebuilding the bundle updates the app without restarting the server:
+Create `src/server.ts`. Pass `new URL(..., import.meta.url)` rather than relative paths so the server finds `dist/` regardless of the working directory chosen by the MCP host; `createA2uiApp` re-reads `html` on every `resources/read` request so rebuilding the bundle updates the app without restarting the server:
 
 ```typescript
 // src/server.ts
+import {registerExpressTools} from '@a2ui/embed/mcp/express';
 import {createA2uiApp} from '@a2ui/embed/mcp/server';
 import {McpServer} from '@modelcontextprotocol/sdk/server/mcp.js';
 import {z} from 'zod';
 
-import {createReleaseComposer} from './composer.js';
+import {createReleaseRef, resolveReleaseRef} from './data_refs.js';
 import {approveRelease, getRelease} from './releases.js';
 
-export function createReleaseServer(
-  callModel: (systemPrompt: string, userPrompt: string) => Promise<string>,
-): McpServer {
+export function createReleaseServer(): McpServer {
   const server = new McpServer({name: 'release-tracker', version: '1.0.0'});
 
   const app = createA2uiApp(server, {
     html: new URL('../dist/a2ui-app.html', import.meta.url),
     catalogSchema: new URL('../dist/a2ui-app.catalog.json', import.meta.url),
   });
+
+  server.registerTool(
+    'get_release_status',
+    {
+      description: 'Fetches release metrics and returns a dataRef for render_release_view.',
+      inputSchema: {service: z.string()},
+    },
+    async ({service}) => {
+      const state = await getRelease(service);
+      const dataRef = createReleaseRef(service);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `${service} ${state.version}: ${state.status} (${state.approvals}/${state.requiredApprovals} approvals). dataRef="${dataRef}". Available paths: $/release (service, version, status, approvals, requiredApprovals), $/selectedTab.`,
+          },
+        ],
+      };
+    },
+  );
 
   app.action(
     'approve_release',
@@ -161,50 +203,50 @@ export function createReleaseServer(
   );
 
   app.followUp('draft_release_notes', {
+    description: 'Asks the chat assistant to draft release notes for the current version.',
     template: 'Draft concise customer release notes for {service} version {version}.',
     argsSchema: {service: z.string(), version: z.string()},
   });
 
-  const composeReleaseSurface = createReleaseComposer(app.describeActions(), callModel);
-
-  app.tool(
-    'release_status',
-    {
-      description: 'Shows release status and approval controls for a service.',
-      inputSchema: {service: z.string()},
+  registerExpressTools(app, {
+    guideToolName: 'get_release_ui_guide', // Optional (default: 'get_a2ui_guide')
+    renderToolName: 'render_release_view', // Optional (default: 'render_a2ui')
+    resolveDataRef: dataRef => resolveReleaseRef(dataRef), // Optional
+    examples: {
+      release_card: [
+        'surface("release_card", sendDataModel=true)',
+        'root = Card(Column([',
+        '  Text(formatString("### ${/release/service} ${/release/version}")),',
+        '  ApprovalGauge(approvals=$/release/approvals, required=$/release/requiredApprovals),',
+        '  Row([',
+        '    Button(Text("Approve"), variant="primary", action=Event("approve_release", {service: $/release/service})),',
+        '    Button(Text("Draft notes"), action=Event("draft_release_notes", {service: $/release/service, version: $/release/version}))',
+        '  ])',
+        ']))',
+      ].join('\n'),
     },
-    async ({service}) => {
-      const state = await getRelease(service);
-      const releaseData = {service, ...state};
-      return {
-        text: `${service} ${state.version}: ${state.status} (${state.approvals} approvals).`,
-        a2ui: await composeReleaseSurface(`Release status for ${service}`, releaseData),
-      };
-    },
-  );
+  });
 
   return server;
 }
 ```
 
 <details>
-<summary>View generated Express and compiled wire payload</summary>
+<summary>View host-authored Express and compiled wire payload</summary>
 
-Given the catalog prompt and `app.describeActions()`, the model returns a compact `<a2ui>` Express block tailored to the request:
+After calling `get_release_status` (receiving `dataRef="rel_1"`) and `get_release_ui_guide` once per session, the host model calls `render_release_view` with compact Express and `dataRef: "rel_1"`:
 
 ```text
-<a2ui>
 surface("release_card", sendDataModel=true)
-heading = Text("### checkout-api 2.4.0")
+heading = Text(formatString("### ${/release/service} ${/release/version}"))
 summary = Text(formatString("**Status:** ${/release/status} (${/release/approvals} approvals)"))
 approve_btn = Button(Text("Approve release"), variant="primary", action=Event("approve_release", {service: $/release/service}))
 notes_btn = Button(Text("Draft release notes"), action=Event("draft_release_notes", {service: $/release/service, version: $/release/version}))
 actions = Row([approve_btn, notes_btn])
 root = Card(Column([heading, summary, actions]))
-</a2ui>
 ```
 
-`processor.parseResponse` compiles that block into a `createSurface` message, and the composer appends the server's `updateDataModel` message:
+`registerExpressTools` compiles that block into a `createSurface` message, merges the authoritative `dataRef` state into `dataModel` (overriding any non-editable fields), validates the result, and returns `structuredContent.a2ui`:
 
 ```json
 [
@@ -215,7 +257,14 @@ root = Card(Column([heading, summary, actions]))
       "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
       "sendDataModel": true,
       "components": [
-        {"id": "heading", "component": "Text", "text": "### checkout-api 2.4.0"},
+        {
+          "id": "heading",
+          "component": "Text",
+          "text": {
+            "@call": "formatString",
+            "args": {"value": "### ${/release/service} ${/release/version}"}
+          }
+        },
         {
           "id": "summary",
           "component": "Text",
@@ -259,26 +308,22 @@ root = Card(Column([heading, summary, actions]))
           "component": "Column",
           "children": ["heading", "summary", "actions"]
         }
-      ]
-    }
-  },
-  {
-    "version": "1.0",
-    "updateDataModel": {
-      "surfaceId": "release_card",
-      "path": "/release",
-      "value": {
-        "service": "checkout-api",
-        "version": "2.4.0",
-        "approvals": 1,
-        "status": "Awaiting sign-off"
+      ],
+      "dataModel": {
+        "release": {
+          "service": "checkout-api",
+          "version": "2.4.0",
+          "approvals": 1,
+          "status": "Awaiting sign-off"
+        },
+        "selectedTab": "overview"
       }
     }
   }
 ]
 ```
 
-`app.tool` validates those messages and wraps them in an MCP `CallToolResult` where `content` holds the summary for the outer host model and `structuredContent.a2ui.messages` holds the A2UI payload:
+`app.tool` wraps the validated messages in an MCP `CallToolResult` where `content` holds the short summary for the host model and `structuredContent.a2ui.messages` holds the A2UI payload:
 
 ```json
 {
@@ -299,22 +344,21 @@ root = Card(Column([heading, summary, actions]))
 
 </details>
 
-## Step 5: Connect the server transport
+## Step 5: Connect the server transport and host guidance
 
-Create `src/index.ts` to pass your LLM client (`callModel` from `./model.js`) into `createReleaseServer` and connect over stdio, which desktop and IDE MCP hosts spawn directly:
+Create `src/index.ts` to connect over stdio, which desktop and IDE MCP hosts spawn directly:
 
 ```typescript
 // src/index.ts
 import {StdioServerTransport} from '@modelcontextprotocol/sdk/server/stdio.js';
 
-import {callModel} from './model.js';
 import {createReleaseServer} from './server.js';
 
-const server = createReleaseServer(callModel);
+const server = createReleaseServer();
 await server.connect(new StdioServerTransport());
 ```
 
-Add `"build": "a2ui-embed build && tsc"` to `package.json`, run `npm run build`, and register the built server in your MCP Apps host configuration (such as Claude Desktop or Antigravity):
+Add `"build": "a2ui-embed build && tsc"` to `package.json`, run `npm run build`, and register the server in your MCP Apps host (such as Claude Desktop, Antigravity, or VS Code):
 
 ```json
 {
@@ -327,86 +371,98 @@ Add `"build": "a2ui-embed build && tsc"` to `package.json`, run `npm run build`,
 }
 ```
 
-Ask the host to check the release status for `checkout-api`. The host calls `release_status`, your server composes and validates the A2UI surface with `@a2ui/agent`, the host sends the short text summary to the outer model, and the sandboxed iframe renders the interactive card.
+For hosts that lazy-load MCP tool schemas or bundle plugins with skills and rules (such as Antigravity), pair your MCP server with a short companion skill or instruction file covering three workflow cues:
+
+1. Call the domain data tool first to retrieve authoritative records and a `dataRef`.
+2. Call `get_release_ui_guide` once per session before authoring Express.
+3. Call `render_release_view` as the final tool call of the turn so the host keeps the interactive card hoisted inline above the assistant's reply instead of collapsing it inside intermediate tool steps.
+
+Ask the host to check the release status for `checkout-api`. The host fetches the authoritative record, composes a tailored Express layout over your catalog, and displays the interactive card with working in-place approvals.
 
 ---
 
-## Register a custom catalog
+## Additional steps
 
-When a workflow needs domain-specific widgets alongside or instead of `basicCatalog`, author your custom Web Components first (see [Authoring Universal Web Components](../authoring-universal-components/) and [How to Define a Catalog](../defining-a-catalog/)), group them into a `Catalog` with optional authoring instructions, and list that catalog in `a2ui-embed.config.ts`:
+### Try or preview with `@a2ui/mcp-renderer`
 
-```typescript
-// src/release_catalog.ts
-import type {WebComponentImplementation} from '@a2ui/web_core/universal';
-import {Catalog} from '@a2ui/web_core/v1_0';
-import {StatCard} from './stat_card.js';
+Stage 1 uses the same `registerExpressTools` helper with `allowSubmit: true` and no domain backend to turn any MCP Apps host into an interactive A2UI Express canvas. It bundles a unified Basic + Essentials superset catalog (`ChoiceCards`, sortable `Table`, inline-SVG `Chart`, `KpiStrip`, `Stepper`, `ProgressBar`, `Badge`, and `Collapsible` alongside standard Basic components and functions) so the host model can synthesize decision cards, charts, tables, and calculators over everyday chat or data returned by existing headless MCP servers.
 
-export const RELEASE_CATALOG_ID = 'https://example.com/catalogs/release/v1/catalog.json';
+Run the prebuilt renderer over stdio or point it at your own `a2ui-embed.config.ts` to preview a custom catalog without writing an MCP server:
 
-export const releaseCatalog = new Catalog<WebComponentImplementation>(
-  RELEASE_CATALOG_ID,
-  '1.0',
-  [StatCard],
-  [],
-  {instructions: 'Use StatCard for numeric release metrics such as approval counts.'},
-);
+```bash
+# Serve the prebuilt Basic + Essentials superset catalog
+npx -y @a2ui/mcp-renderer
+
+# Build and preview your own custom catalog live
+npx -y @a2ui/mcp-renderer --config ./a2ui-embed.config.ts
 ```
 
-```typescript
-// a2ui-embed.config.ts
-import {basicCatalog, defineConfig} from '@a2ui/embed/build';
-import {releaseCatalog} from './src/release_catalog.js';
+For end users in desktop hosts, package the server as a one-click local extension (such as a `.mcpb` Desktop Extension in Claude Desktop or a plugin with a companion skill and trigger rule in Antigravity) so no terminal command is required.
 
-export default defineConfig({
-  catalogs: [basicCatalog, releaseCatalog],
-  output: 'dist/a2ui-app.html',
-});
-```
+### Compose surfaces with a server-side agent
 
-Rerun `npx a2ui-embed build` to inline both catalogs into `dist/a2ui-app.html` and write each catalog's schema, `protocolVersion`, and `instructions` into `dist/a2ui-app.catalog.json`. In `src/composer.ts`, load your custom catalog from `dist/a2ui-app.catalog.json` with `InMemoryCatalogProvider` so the Node.js server never imports browser component code, then register both catalogs on `A2uiGenerator`:
+Stage 3 fits hosted 1P or SaaS MCP servers that already run a backend agent, want single-turn latency, and prefer to keep A2UI invisible to the outer host model. Instead of calling `registerExpressTools`, invoke `@a2ui/agent` (`A2uiGenerator` + `CatalogConfig`) inside `app.tool(...)`, append `app.describeActions()` to `catalog.instructions`, and append a server-owned `updateDataModel` message with your verified domain data:
 
 ```typescript
 // src/composer.ts
 import {readFileSync} from 'node:fs';
 import {A2uiGenerator, CatalogConfig, InMemoryCatalogProvider} from '@a2ui/agent';
 import type {CatalogSchemaFile} from '@a2ui/embed/contract';
+import type {AgentToRendererMessage} from '@a2ui/web_core/v1_0';
 
-const catalogSchema = JSON.parse(
-  readFileSync(new URL('../dist/a2ui-app.catalog.json', import.meta.url), 'utf8'),
-) as CatalogSchemaFile;
-const releaseCatalog = new InMemoryCatalogProvider(
-  catalogSchema.catalogs[RELEASE_CATALOG_ID],
-).load();
+import {RELEASE_CATALOG_ID} from './release_catalog.js';
 
-const generator = new A2uiGenerator([
-  new CatalogConfig(basicCatalogWithInstructions),
-  new CatalogConfig(releaseCatalog),
-]);
-const processor = generator.createProcessor({
-  '1.0': {supportedCatalogIds: [basicCatalog.id, RELEASE_CATALOG_ID]},
-});
+export function createReleaseComposer(
+  actionInstructions: string,
+  callModel: (systemPrompt: string, userPrompt: string) => Promise<string>,
+) {
+  const catalogSchema = JSON.parse(
+    readFileSync(new URL('../dist/a2ui-app.catalog.json', import.meta.url), 'utf8'),
+  ) as CatalogSchemaFile;
+  const loaded = new InMemoryCatalogProvider(catalogSchema.catalogs[RELEASE_CATALOG_ID]).load();
+  const catalog = loaded.copyWith({
+    instructions: [
+      loaded.instructions,
+      actionInstructions,
+      'Start <a2ui> with surface("release_card", sendDataModel=true) and bind release fields to $/release.',
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
+  });
+
+  const processor = new A2uiGenerator([new CatalogConfig(catalog)]).createProcessor({
+    '1.0': {supportedCatalogIds: [RELEASE_CATALOG_ID]},
+  });
+
+  return async (
+    prompt: string,
+    releaseData: Record<string, unknown>,
+  ): Promise<AgentToRendererMessage[]> => {
+    const raw = await callModel(processor.promptSnippet, prompt);
+    const compiled = processor
+      .parseResponse(raw)
+      .flatMap(part => (part.type === 'a2ui' ? part.a2ui : []));
+
+    return [
+      ...compiled,
+      {
+        version: '1.0',
+        updateDataModel: {surfaceId: 'release_card', path: '/release', value: releaseData},
+      },
+    ];
+  };
+}
 ```
 
-`@a2ui/agent` includes both catalogs and `releaseCatalog.instructions` in `processor.promptSnippet` and tags compiled custom components with `'@catalogId': RELEASE_CATALOG_ID` automatically.
+### Share surface state with the host model
 
-Keep two rules in mind when building custom catalogs with `a2ui-embed build`:
-
-- Component `id` values, function names, and function argument names in A2UI v1.0 must be valid Unicode UAX #31 identifiers (`stat_card`, not `stat-card`), whereas browser custom element tag names require a hyphen (`a2ui-stat-card`).
-- `a2ui-embed build` evaluates `a2ui-embed.config.ts` in Node.js to write `dist/a2ui-app.catalog.json` and bundles the same module graph for the browser. Keep DOM globals (`document`, `window`) inside component lifecycle or `render()` methods, and keep Node-only imports (`node:fs`) out of the config file and catalog modules.
-
----
-
-## Additional steps
-
-### Share surface state with the model
-
-Setting `sendDataModel: true` on [`createSurface`](/specification/v1.0/schemas/#agent_to_renderer.json/$defs/CreateSurfaceMessage) (as `surface("release_card", sendDataModel=true)` does in Step 3) tells `@a2ui/embed` to share user-driven changes to the surface [Data Model](../../concepts/data-binding/) with the outer host model.
+Setting `sendDataModel: true` on [`createSurface`](/specification/v1.0/schemas/#agent_to_renderer.json/$defs/CreateSurfaceMessage) (`registerExpressTools` sets this by default) tells `@a2ui/embed` to share user-driven changes to the surface [Data Model](../../concepts/data-binding/) with the outer host model.
 
 Whenever the user edits a bound input or triggers an action whose response mutates the surface Data Model, `@a2ui/embed` waits for 300 ms of inactivity and sends `ui/update-model-context` to the host. Supporting hosts attach that JSON snapshot to the user's next chat message without starting a new turn, so the user can ask follow-up questions about their current selection without calling another tool. Initial renders and new tool results do not trigger context updates, and updates default to a 16 KiB size cap (`modelContext.maxBytes`), omitting the largest surface data models by name if exceeded so the model never receives truncated JSON.
 
 ### Return fixed layouts without a model call
 
-For narrow tools that always display the same fixed widget, or as a static fallback when model retries fail, a tool handler can return `AgentToRendererMessage[]` directly without calling `@a2ui/agent`:
+For narrow tools that always display one fixed widget, or as a deterministic fallback, a tool handler registered with `app.tool(...)` can return `AgentToRendererMessage[]` directly without calling `@a2ui/agent`:
 
 ```typescript
 const fallbackMessages: AgentToRendererMessage[] = [
@@ -414,7 +470,7 @@ const fallbackMessages: AgentToRendererMessage[] = [
     version: '1.0',
     createSurface: {
       surfaceId: 'release_card',
-      catalogId: basicCatalog.id,
+      catalogId: RELEASE_CATALOG_ID,
       sendDataModel: true,
       components: [
         {id: 'root', component: 'Card', child: 'heading'},
@@ -431,10 +487,10 @@ const fallbackMessages: AgentToRendererMessage[] = [
 Any MCP server in Python, Go, Rust, or Java can serve an HTML file built by `a2ui-embed build` by following the [server and app contract](#server-and-app-contract-reference). Run `npx a2ui-embed build` during your build step to produce `dist/a2ui-app.html` and `dist/a2ui-app.catalog.json`, pair it with the matching [Agent SDK](../../concepts/sdks/#agent-sdk) (`a2ui-agent-sdk` in Python), and implement three MCP wire rules:
 
 1. Register `ui://a2ui/app.html` as an MCP resource with MIME type `text/html;profile=mcp-app`, returning the contents of `dist/a2ui-app.html`.
-2. Attach `_meta: {"ui": {"resourceUri": "ui://a2ui/app.html"}}` to model-facing tools, and return a text summary in `content` plus `{"a2ui": {"contractVersion": "1.0", "messages": [...]}}` in `structuredContent`.
+2. Attach `_meta: {"ui": {"resourceUri": "ui://a2ui/app.html"}}` to model-facing UI tools, and return a text summary in `content` plus `{"a2ui": {"contractVersion": "1.0", "messages": [...]}}` in `structuredContent`.
 3. Register an app-only `a2ui_action` tool (`_meta: {"ui": {"visibility": ["app"]}}`) accepting `{name, surfaceId, sourceComponentId?, context}` to handle button clicks and follow-ups.
 
-In Python (`pip install "mcp>=1.20,<2" a2ui-agent-sdk`), compile model output with `A2uiGenerator` and wrap the resulting messages in `CallToolResult`:
+In Python (`pip install "mcp>=1.20,<2" a2ui-agent-sdk`), compile Express from either the host model (Stage 2) or a backend model (Stage 3) with `A2uiGenerator` and wrap the resulting messages in `CallToolResult`:
 
 ```python
 # Inside your MCP server's call_tool handler
@@ -449,10 +505,9 @@ processor = A2uiGenerator([CatalogConfig(catalog=catalog)]).create_processor(
     {"1.0": {"supportedCatalogIds": [catalog.catalog_id]}}
 )
 
-raw = await call_model(processor.prompt_snippet, f"Show release status for {service}.")
 messages = [
     msg.model_dump(by_alias=True, exclude_unset=True)
-    for part in processor.parse_response(raw)
+    for part in processor.parse_response(f"<a2ui>\n{express_source}\n</a2ui>")
     if isinstance(part, A2uiPart)
     for msg in part.a2ui
 ]
@@ -487,7 +542,7 @@ Keep three additional host behaviors in mind:
 
 - Clicking `http:`, `https:`, or `mailto:` links inside Markdown `Text` components dispatches `ui/open-link` to the host rather than navigating the sandboxed iframe.
 - `@a2ui/embed` syncs light and dark color schemes, fonts, and MCP Apps `--color-*` host style variables onto `--a2ui-*` Basic Catalog CSS properties whenever `ui/notifications/host-context-changed` fires.
-- Give model-facing tools clear domain names (`release_status`, `triage_inbox`) because hosts that lazy-load MCP tool schemas select tools by name before reading descriptions, and keep full prefixed names (`mcp_<plugin>_<server>_<tool>`) within 64 characters.
+- Give model-facing tools clear domain names (`get_release_status`, `render_release_view`) because hosts that lazy-load MCP tool schemas select tools by name before reading descriptions, and keep full prefixed names (`mcp_<plugin>_<server>_<tool>`) within 64 characters.
 
 <details>
 <summary>Host CSS variable mappings and layout overrides</summary>
@@ -547,17 +602,21 @@ return toToolResult({
 ```
 
 <details>
-<summary>End-to-end MCP Apps sequence diagram</summary>
+<summary>End-to-end MCP Apps sequence diagram (hybrid Stage 2)</summary>
 
 ```mermaid
 sequenceDiagram
-    participant Host as MCP Apps Host
-    participant Server as MCP Server (@a2ui/embed + @a2ui/agent)
+    participant Host as MCP Apps Host (Host Model)
+    participant Server as Domain MCP Server (@a2ui/embed)
     participant App as App Iframe (ui://a2ui/app.html)
 
-    Host->>Server: tools/call (release_status)
-    Server->>Server: Compose A2UI Express with LLM, append data, validate
-    Server-->>Host: CallToolResult (content text + structuredContent.a2ui)
+    Host->>Server: tools/call (get_release_status)
+    Server-->>Host: Summary + opaque dataRef + available $/... paths
+    Host->>Server: tools/call (get_release_ui_guide, once per session)
+    Server-->>Host: Catalog signatures + registered actions + examples
+    Host->>Server: tools/call (render_release_view with Express + dataRef)
+    Server->>Server: Compile Express, merge authoritative dataRef, validate
+    Server-->>Host: CallToolResult (content summary + structuredContent.a2ui)
     Host->>Server: resources/read (ui://a2ui/app.html)
     Server-->>Host: Single-file HTML bundle
     Host->>App: Mount sandboxed iframe + ui/initialize
