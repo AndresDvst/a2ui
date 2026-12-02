@@ -2,7 +2,7 @@
 
 ## Documentation
 
-- [How to Extend the A2UI SDK](../docs/site/src/content/docs/guides/extending-the-sdk.mdx) ([a2ui.org/guides/extending-the-sdk/](https://a2ui.org/guides/extending-the-sdk/)): How to build third-party A2UI extensions using `a2ui.agent`, `InferenceFormatFactory`, `A2uiTransformer`, `MacroExpander`, `commit_or_validate_messages`, and `@experimental` `CatalogSchemaInspector`.
+- [How to Extend the A2UI SDK](../docs/site/src/content/docs/guides/extending-the-sdk.mdx): How to build third-party A2UI extensions using `a2ui.agent`, `InferenceFormatFactory`, `A2uiTransformer`, `MacroExpander`, `commit_or_validate_messages`, and `@experimental` `CatalogSchemaInspector`.
 - [A2A Agent Development Guide](a2ui_agent/agent_development.md): Building AI agents with `a2ui-agent-sdk`.
 
 ## Detect non-released changes
