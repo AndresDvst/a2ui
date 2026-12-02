@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, deque
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 from typing import (
     Any,
@@ -710,6 +710,9 @@ def _derive_structural_floor(
     return floor
 
 
+_NO_PARENT_SENTINEL = "\x00__no_parent__"
+
+
 def _prune_catalogs(
     catalogs: Sequence[CatalogApi],
     graph: CatalogDecisionGraph,
@@ -727,13 +730,25 @@ def _prune_catalogs(
     specs: dict[_NodeKey, ComponentNodeSpec | None] = {}
 
     for cid_idx, catalog in enumerate(catalogs):
-        for comp_name in catalog.components:
+        for comp_name, comp_obj in catalog.components.items():
             key: _NodeKey = (cid_idx, comp_name)
             decl_index[key] = len(all_keys)
             all_keys.append(key)
             keys_by_name.setdefault(comp_name, []).append(key)
             scores[key] = answers[f"prune:{cid_idx}:{comp_name}"].yes
-            specs[key] = graph.get_component_by_key((catalog.catalog_id, comp_name))
+            spec = graph.get_component_by_key((catalog.catalog_id, comp_name))
+            raw_allowed_parents = (
+                comp_obj.schema.get("allowedParents")
+                if isinstance(getattr(comp_obj, "schema", None), Mapping)
+                else None
+            )
+            if (
+                spec is not None
+                and isinstance(raw_allowed_parents, list)
+                and len(raw_allowed_parents) == 0
+            ):
+                spec = replace(spec, allowed_parents=(_NO_PARENT_SENTINEL,))
+            specs[key] = spec
 
     kept: set[_NodeKey] = {
         key for key in all_keys if scores[key] >= config.prune_threshold
@@ -1146,6 +1161,27 @@ class DecisionCascadeRouter(Generic[TemplateT]):
             conversation=conversation,
             input_parts=input_parts,
         )
+        if not isinstance(batch, DecisionBatch):
+            raise ValueError(
+                "batch_formatter must return a DecisionBatch, got"
+                f" {type(batch).__name__}."
+            )
+        expected_qids: list[str] = ["gate:needs_ui"]
+        if include_tier:
+            expected_qids.append("route:tier")
+        if active_templates:
+            expected_qids.append("route:template")
+        if include_prune:
+            for cid_idx, catalog in enumerate(catalogs):
+                for comp_name in catalog.components:
+                    expected_qids.append(f"prune:{cid_idx}:{comp_name}")
+        present_qids = {q.id for q in batch.questions}
+        missing_qids = [qid for qid in expected_qids if qid not in present_qids]
+        if missing_qids:
+            raise ValueError(
+                "batch_formatter returned a DecisionBatch missing required"
+                f" question IDs: {missing_qids}."
+            )
         answers = await invoke_decision_model(
             self._decision_model, batch, timeout_seconds=timeout_seconds
         )

@@ -18,9 +18,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+import json
 from typing import Any, TypeAlias
 
 from a2ui.experimental.decision import ActionSpec, PointerSummary
+
+from .._warnings import experimental
 
 
 @dataclass(frozen=True)
@@ -48,21 +51,42 @@ StateFormatter: TypeAlias = Callable[[BindingState], str]
 """Formats a `BindingState` into the `DecisionBatch.state` text."""
 
 
-def format_binding_state(state: BindingState) -> str:
-    """Formats `state` as English text: the default `StateFormatter`."""
+def _quote_prompt_value(value: Any) -> str:
+    """Quotes `value` as a single-line JSON string so newlines cannot inject lines."""
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _format_binding_state(state: BindingState) -> str:
+    """Internal undecorated implementation of `format_binding_state`."""
     lines = [
-        f"Intent: {state.intent.strip()}",
-        f"Tool: {state.source_name}",
+        f"Intent: {_quote_prompt_value(state.intent.strip())}",
+        f"Tool: {_quote_prompt_value(state.source_name)}",
     ]
-    lines.extend(f"{key}: {value}" for key, value in state.context.items())
+    lines.extend(
+        f"{_quote_prompt_value(key)}: {_quote_prompt_value(value)}"
+        for key, value in state.context.items()
+    )
     lines.append("Pointers:")
     for ptr in state.pointers:
-        extra = f", keys={list(ptr.element_keys)}" if ptr.element_keys else ""
+        extra = (
+            f", keys={json.dumps(list(ptr.element_keys), ensure_ascii=False)}"
+            if ptr.element_keys
+            else ""
+        )
         lines.append(
-            f"- {ptr.path} ({ptr.value_type}/{ptr.semantic_type},"
-            f" label={ptr.label}{extra})"
+            f"- {_quote_prompt_value(ptr.path)} ({ptr.value_type}/{ptr.semantic_type},"
+            f" label={_quote_prompt_value(ptr.label)}{extra})"
         )
     if state.actions:
-        action_list = ", ".join(f"{a.id} ({a.label})" for a in state.actions)
+        action_list = ", ".join(
+            f"{_quote_prompt_value(a.id)} ({_quote_prompt_value(a.label)})"
+            for a in state.actions
+        )
         lines.append(f"Actions: {action_list}")
     return "\n".join(lines)
+
+
+@experimental
+def format_binding_state(state: BindingState) -> str:
+    """Formats `state` as English text: the default `StateFormatter`."""
+    return _format_binding_state(state)

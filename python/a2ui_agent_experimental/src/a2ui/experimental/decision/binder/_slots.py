@@ -112,9 +112,18 @@ def _pointer_matches_slot(
     if expected == "array":
         # The only array slot is a string list (`DynamicStringList`).
         return _is_string_list_pointer(ptr, data_model)
-    if integer_only and expected == "number":
+    if expected == "number":
         found, val = resolve_json_pointer(data_model, ptr.path)
-        return found and _is_integer_value(val)
+        if (
+            not found
+            or isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+        ):
+            return False
+        if integer_only:
+            return _is_integer_value(val)
+        return True
     return True
 
 
@@ -300,7 +309,11 @@ def _decode_literal_primitive(
     if slot.value_type == "string":
         return (isinstance(value, str), value)
     if slot.value_type == "number":
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
             return False, None
         if slot.name in target.integer_slots:
             if not _is_integer_value(value):

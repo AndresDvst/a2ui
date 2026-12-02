@@ -23,6 +23,7 @@ from typing import Any, TypeGuard
 
 from a2ui.core import A2uiCatalogError
 
+from .._warnings import experimental
 from ..catalog_graph import CatalogDecisionGraph
 from ..models import ComponentNodeSpec, SlotKind
 from .models import (
@@ -228,16 +229,10 @@ def _extract_component_id(comp: Mapping[str, Any], seen_ids: set[str]) -> str:
     return comp_id
 
 
-def extract_gates_and_variants(
+def _extract_gates_and_variants(
     components: Sequence[Mapping[str, Any]],
 ) -> tuple[tuple[GateSpec, ...], tuple[VariantGroupSpec, ...]]:
-    """Extracts and validates all `a2ui_gate` and `a2ui_variant` declarations.
-
-    Raises:
-        A2uiCatalogError: If `root` is missing or gated, if a component declares
-            both a gate and a variant, if duplicate component or variant names
-            occur, or if any extension dict is malformed.
-    """
+    """Internal undecorated implementation of `extract_gates_and_variants`."""
     seen_ids: set[str] = set()
     gates: list[GateSpec] = []
     variant_options_by_group: dict[str, list[VariantOption]] = {}
@@ -501,24 +496,14 @@ def _reachable_from_root(
     return reachable
 
 
-def prune_components(
+def _prune_components(
     components: Sequence[Mapping[str, Any]],
     pruned_ids: Collection[str],
     *,
     graph: CatalogDecisionGraph | None = None,
     surface_catalog_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
-    """Prunes `pruned_ids`, cascades upward/downward, and strips gate metadata.
-
-    When `graph` is provided, derives child slots, required-child checks, and
-    named child arrays directly from catalog schemas. Otherwise falls back to
-    BasicCatalog child keys (`child`, `trigger`, `content`, `children`, `tabs`).
-    Unreachable descendants are dropped via BFS from `root`.
-
-    Returns:
-        `(surviving_components, all_pruned_ids)`. If `root` loses a required
-        child during upward cascade, returns `([], all_component_ids)`.
-    """
+    """Internal undecorated implementation of `prune_components`."""
     copies: list[dict[str, Any]] = [copy.deepcopy(dict(c)) for c in components]
     all_ids = [str(c["id"]) for c in copies if isinstance(c.get("id"), str)]
     pruned: set[str] = set(pruned_ids)
@@ -549,3 +534,44 @@ def prune_components(
             final_pruned.append(comp_id)
 
     return surviving, tuple(final_pruned)
+
+
+@experimental
+def extract_gates_and_variants(
+    components: Sequence[Mapping[str, Any]],
+) -> tuple[tuple[GateSpec, ...], tuple[VariantGroupSpec, ...]]:
+    """Extracts and validates all `a2ui_gate` and `a2ui_variant` declarations.
+
+    Raises:
+        A2uiCatalogError: If `root` is missing or gated, if a component declares
+            both a gate and a variant, if duplicate component or variant names
+            occur, or if any extension dict is malformed.
+    """
+    return _extract_gates_and_variants(components)
+
+
+@experimental
+def prune_components(
+    components: Sequence[Mapping[str, Any]],
+    pruned_ids: Collection[str],
+    *,
+    graph: CatalogDecisionGraph | None = None,
+    surface_catalog_id: str | None = None,
+) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
+    """Prunes `pruned_ids`, cascades upward/downward, and strips gate metadata.
+
+    When `graph` is provided, derives child slots, required-child checks, and
+    named child arrays directly from catalog schemas. Otherwise falls back to
+    BasicCatalog child keys (`child`, `trigger`, `content`, `children`, `tabs`).
+    Unreachable descendants are dropped via BFS from `root`.
+
+    Returns:
+        `(surviving_components, all_pruned_ids)`. If `root` loses a required
+        child during upward cascade, returns `([], all_component_ids)`.
+    """
+    return _prune_components(
+        components,
+        pruned_ids,
+        graph=graph,
+        surface_catalog_id=surface_catalog_id,
+    )

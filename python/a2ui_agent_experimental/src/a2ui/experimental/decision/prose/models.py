@@ -82,13 +82,10 @@ class ProseTemplateSpec:
     description: str
     surface: ExpressSurfaceSpec
     fields: tuple[TypedFieldSpec, ...]
-    catalog_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.id.strip():
             raise ValueError("ProseTemplateSpec.id must be non-empty.")
-        if self.catalog_id is None and self.surface.catalog_id is not None:
-            object.__setattr__(self, "catalog_id", self.surface.catalog_id)
         if not self.fields:
             raise ValueError(
                 f"ProseTemplateSpec '{self.id}' must declare at least one"
@@ -134,7 +131,7 @@ class ExtractionThresholds:
     max_p_null: float = 0.5
     reject_truncated: bool = True
     reject_needs_review: bool = True
-    require_grounded_span: bool = False
+    require_grounded_span: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(

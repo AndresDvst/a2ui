@@ -2,7 +2,7 @@
 
 ## Documentation
 
-- [Developer Guide: Extending A2UI with the Public APIs](extending_a2ui.md): How to build third-party A2UI extensions using `commit_or_validate_messages`, `MacroExpander`, `@experimental` `CatalogSchemaInspector`, and optional ADK UI callback hooks.
+- [Developer Guide: Extending A2UI with the Public APIs](extending_a2ui.md): How to build third-party A2UI extensions using `commit_or_validate_messages`, `MacroExpander`, and `@experimental` `CatalogSchemaInspector`.
 - [A2A Agent Development Guide](a2ui_agent/agent_development.md): Building AI agents with `a2ui-agent-sdk`.
 
 ## Detect non-released changes

@@ -22,6 +22,7 @@ import math
 from typing import Any
 
 from a2ui.core import A2uiCatalogError, CatalogApi
+from a2ui.core.schema import ProtocolVersion
 from a2ui.inference_formats import to_message_models
 from a2ui.utils import RendererState, commit_or_validate_messages, seed_surface_catalogs
 
@@ -38,7 +39,7 @@ from .. import (
     invoke_decision_model,
     redact_payload,
 )
-from .._internal import _validate_unit_interval
+from .._internal import _compose_secret_filter, _validate_unit_interval
 from .._warnings import experimental
 from ..catalog_graph import _build_catalog_decision_graph
 from .models import (
@@ -48,7 +49,7 @@ from .models import (
     GateSpec,
     VariantGroupSpec,
 )
-from .pruner import extract_gates_and_variants, prune_components
+from .pruner import _extract_gates_and_variants, _prune_components
 
 DEFAULT_MIN_CONFIDENCE = 0.65
 DEFAULT_MAX_PAIRS = 400
@@ -122,23 +123,44 @@ def _format_state_text(
 
 
 def _build_template_questions(
-    prepared: _PreparedTemplate, *, prefix_template_id: bool = False
-) -> list[DecisionQuestion]:
-    """Builds `QuestionKind.BOOLEAN` gate and `QuestionKind.CHOICE` variant questions."""
-    prefix = f"{prepared.spec.id}:" if prefix_template_id else ""
+    prepared: _PreparedTemplate,
+    *,
+    template_index: int | None = None,
+) -> tuple[list[DecisionQuestion], dict[tuple[str, str], str]]:
+    """Builds `QuestionKind.BOOLEAN` gate and `QuestionKind.CHOICE` variant questions.
+
+    When `template_index` is provided (during `select_and_evaluate`), uses
+    unambiguous positional IDs (`gate:<t_idx>:<g_idx>` / `variant:<t_idx>:<v_idx>`)
+    so template, component, or group IDs containing `:` can never collide.
+    Returns `(questions, id_map)` where `id_map` maps `("gate", component_id)`
+    and `("variant", group_name)` to the emitted question ID.
+    """
     questions: list[DecisionQuestion] = []
-    for gate in prepared.gates:
+    id_map: dict[tuple[str, str], str] = {}
+    for g_idx, gate in enumerate(prepared.gates):
+        qid = (
+            f"gate:{template_index}:{g_idx}"
+            if template_index is not None
+            else f"gate:{gate.component_id}"
+        )
+        id_map[("gate", gate.component_id)] = qid
         questions.append(
             DecisionQuestion(
-                id=f"gate:{prefix}{gate.component_id}",
+                id=qid,
                 kind=QuestionKind.BOOLEAN,
                 prompt=gate.condition,
             )
         )
-    for group in prepared.variants:
+    for v_idx, group in enumerate(prepared.variants):
+        qid = (
+            f"variant:{template_index}:{v_idx}"
+            if template_index is not None
+            else f"variant:{group.group}"
+        )
+        id_map[("variant", group.group)] = qid
         questions.append(
             DecisionQuestion(
-                id=f"variant:{prefix}{group.group}",
+                id=qid,
                 kind=QuestionKind.CHOICE,
                 prompt=group.prompt,
                 options=tuple(opt.name for opt in group.options),
@@ -148,19 +170,19 @@ def _build_template_questions(
                 allow_none=group.allow_none,
             )
         )
-    return questions
+    return questions, id_map
 
 
 def _evaluate_gate_answers(
     gates: Sequence[GateSpec],
-    prefix: str,
+    qid_map: Mapping[tuple[str, str], str],
     answer_map: Mapping[str, DecisionAnswer],
     pruned_ids: set[str],
     records: list[GateDecisionRecord],
 ) -> None:
     """Scores boolean gates and records kept/pruned component IDs."""
     for gate in gates:
-        qid = f"gate:{prefix}{gate.component_id}"
+        qid = qid_map[("gate", gate.component_id)]
         ans = answer_map.get(qid)
         if ans is None:
             raise DecisionModelError(f"Decision model omitted answer for '{qid}'.")
@@ -182,13 +204,13 @@ def _evaluate_gate_answers(
 
 def _evaluate_variant_group(
     group: VariantGroupSpec,
-    prefix: str,
+    qid_map: Mapping[tuple[str, str], str],
     answer_map: Mapping[str, DecisionAnswer],
     pruned_ids: set[str],
     records: list[GateDecisionRecord],
 ) -> str | None:
     """Evaluates one variant group, returning an abstention reason if strict fails."""
-    qid = f"variant:{prefix}{group.group}"
+    qid = qid_map[("variant", group.group)]
     ans = answer_map.get(qid)
     if ans is None:
         raise DecisionModelError(f"Decision model omitted answer for '{qid}'.")
@@ -278,10 +300,16 @@ class GatedTemplateEvaluator:
         self._decision_model = decision_model
         self._transport_catalogs = tuple(transport_catalogs)
         self._catalog_graph = _build_catalog_decision_graph(self._transport_catalogs)
+        if self._catalog_graph.protocol_version is not ProtocolVersion.V1_0:
+            raise A2uiCatalogError(
+                "GatedTemplateEvaluator requires v1.0 transport catalogs, got"
+                f" {self._catalog_graph.protocol_version.value!r}."
+            )
+        self._wire_version = self._catalog_graph.protocol_version.value.lstrip("v")
         self._min_confidence = min_confidence
         self._max_pairs = max_pairs
         self._max_values_chars = max_values_chars
-        self._is_secret = is_secret
+        self._is_secret = _compose_secret_filter(is_secret)
         transport_ids = {c.catalog_id for c in self._transport_catalogs}
         self._templates: dict[str, _PreparedTemplate] = {}
         for spec in templates:
@@ -292,7 +320,7 @@ class GatedTemplateEvaluator:
                     f"Gated template {spec.id!r}: unknown catalog_id"
                     f" {spec.catalog_id!r}."
                 )
-            gates, variants = extract_gates_and_variants(spec.components)
+            gates, variants = _extract_gates_and_variants(spec.components)
             self._templates[spec.id] = _PreparedTemplate(
                 spec=spec, gates=gates, variants=variants
             )
@@ -332,7 +360,7 @@ class GatedTemplateEvaluator:
             mutable_paths=mutable_paths,
             is_secret=self._is_secret,
         )
-        questions = _build_template_questions(prepared, prefix_template_id=False)
+        questions, qid_map = _build_template_questions(prepared)
         answer_map: dict[str, DecisionAnswer] = {}
         calls = 0
         if questions:
@@ -356,7 +384,7 @@ class GatedTemplateEvaluator:
         return self._apply_answers(
             prepared,
             answer_map=answer_map,
-            prefix_template_id=False,
+            qid_map=qid_map,
             data_model=data_model,
             surface_id=surface_id,
             exclude=exclude,
@@ -368,6 +396,7 @@ class GatedTemplateEvaluator:
     def _resolve_selected_template(
         self,
         answer_map: Mapping[str, DecisionAnswer],
+        eligible_by_id: Mapping[str, _PreparedTemplate],
         calls: int,
     ) -> tuple[_PreparedTemplate | None, GatedTemplateResult | None]:
         """Resolves `select:template` into a winning template or an abstention."""
@@ -393,12 +422,11 @@ class GatedTemplateEvaluator:
                 ),
                 decision_calls=calls,
             )
-        winner = self._templates.get(choice)
+        winner = eligible_by_id.get(choice)
         if winner is None:
-            return None, GatedTemplateResult(
-                abstained=True,
-                reason=f"unknown template choice '{choice}'",
-                decision_calls=calls,
+            raise DecisionModelError(
+                f"Decision model selected ineligible or unknown template {choice!r}.",
+                code="DECISION_INVALID_OPTION",
             )
         return winner, None
 
@@ -432,6 +460,7 @@ class GatedTemplateEvaluator:
         _PreparedTemplate | None,
         GatedTemplateResult | None,
         dict[str, DecisionAnswer],
+        dict[tuple[str, str], str],
         int,
     ]:
         """Runs 1 combined batch or 2 split batches for template selection and gating."""
@@ -443,10 +472,13 @@ class GatedTemplateEvaluator:
             option_texts=tuple(f"{p.spec.id}: {p.spec.description}" for p in eligible),
             allow_none=True,
         )
-        questions_by_tid = {
-            p.spec.id: _build_template_questions(p, prefix_template_id=True)
-            for p in eligible
-        }
+        eligible_by_id = {p.spec.id: p for p in eligible}
+        questions_by_tid: dict[str, list[DecisionQuestion]] = {}
+        qid_maps_by_tid: dict[str, dict[tuple[str, str], str]] = {}
+        for t_idx, prep in enumerate(eligible):
+            qs, qmap = _build_template_questions(prep, template_index=t_idx)
+            questions_by_tid[prep.spec.id] = qs
+            qid_maps_by_tid[prep.spec.id] = qmap
         all_gate_questions = [q for p in eligible for q in questions_by_tid[p.spec.id]]
         total_pairs = len(select_q.candidates()) + sum(
             len(q.candidates()) for q in all_gate_questions
@@ -461,9 +493,11 @@ class GatedTemplateEvaluator:
             timeout_seconds=timeout_seconds,
         )
         answer_map = {ans.question_id: ans for ans in answers}
-        winner, abstention = self._resolve_selected_template(answer_map, 1)
+        winner, abstention = self._resolve_selected_template(
+            answer_map, eligible_by_id, 1
+        )
         if abstention is not None or winner is None:
-            return None, abstention, answer_map, 1
+            return None, abstention, answer_map, {}, 1
 
         calls = 1
         if split_calls:
@@ -473,7 +507,7 @@ class GatedTemplateEvaluator:
                 answer_map,
                 timeout_seconds=timeout_seconds,
             )
-        return winner, None, answer_map, calls
+        return winner, None, answer_map, qid_maps_by_tid[winner.spec.id], calls
 
     async def select_and_evaluate(
         self,
@@ -529,8 +563,10 @@ class GatedTemplateEvaluator:
             is_secret=self._is_secret,
             max_values_chars=self._max_values_chars,
         )
-        winner, abstention, answer_map, calls = await self._score_selection_batches(
-            state_text, eligible, timeout_seconds=timeout_seconds
+        winner, abstention, answer_map, qid_map, calls = (
+            await self._score_selection_batches(
+                state_text, eligible, timeout_seconds=timeout_seconds
+            )
         )
         if abstention is not None or winner is None:
             assert abstention is not None
@@ -539,7 +575,7 @@ class GatedTemplateEvaluator:
         return self._apply_answers(
             winner,
             answer_map=answer_map,
-            prefix_template_id=True,
+            qid_map=qid_map,
             data_model=data_model,
             surface_id=surface_id,
             exclude=exclude,
@@ -553,7 +589,7 @@ class GatedTemplateEvaluator:
         prepared: _PreparedTemplate,
         *,
         answer_map: Mapping[str, DecisionAnswer],
-        prefix_template_id: bool,
+        qid_map: Mapping[tuple[str, str], str],
         data_model: Mapping[str, Any],
         surface_id: str,
         exclude: Collection[str],
@@ -561,15 +597,14 @@ class GatedTemplateEvaluator:
         decision_calls: int,
         renderer_state: RendererState | None,
     ) -> GatedTemplateResult:
-        """Interprets gate/variant answers, prunes components, and lowers wire output."""
-        prefix = f"{prepared.spec.id}:" if prefix_template_id else ""
+        """Interprets gate/variant answers, prunes components, and transforms wire output."""
         pruned_ids: set[str] = set()
         records: list[GateDecisionRecord] = []
 
-        _evaluate_gate_answers(prepared.gates, prefix, answer_map, pruned_ids, records)
+        _evaluate_gate_answers(prepared.gates, qid_map, answer_map, pruned_ids, records)
         for group in prepared.variants:
             abstain_reason = _evaluate_variant_group(
-                group, prefix, answer_map, pruned_ids, records
+                group, qid_map, answer_map, pruned_ids, records
             )
             if abstain_reason is not None:
                 return GatedTemplateResult(
@@ -581,7 +616,7 @@ class GatedTemplateEvaluator:
                 )
 
         catalog_id = prepared.spec.catalog_id or self._transport_catalogs[0].catalog_id
-        surviving, final_pruned = prune_components(
+        surviving, final_pruned = _prune_components(
             prepared.spec.components,
             pruned_ids,
             graph=self._catalog_graph,
@@ -606,21 +641,21 @@ class GatedTemplateEvaluator:
         raw_messages = list(
             to_message_models([
                 {
-                    "version": "1.0",
+                    "version": self._wire_version,
                     "createSurface": {
                         "surfaceId": surface_id,
                         "catalogId": catalog_id,
                     },
                 },
                 {
-                    "version": "1.0",
+                    "version": self._wire_version,
                     "updateComponents": {
                         "surfaceId": surface_id,
                         "components": surviving,
                     },
                 },
                 {
-                    "version": "1.0",
+                    "version": self._wire_version,
                     "updateDataModel": {
                         "surfaceId": surface_id,
                         "path": "/",

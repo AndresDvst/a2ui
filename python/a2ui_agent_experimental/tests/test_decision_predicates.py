@@ -685,8 +685,14 @@ class TestSessionRateLimiting:
         limiter.reset("s1")
         assert limiter.try_acquire("s1") is True
         assert limiter.try_acquire("s2") is True
+        # At max_sessions capacity with both buckets live: new session fails closed
+        # and does not evict s1's active history.
+        assert limiter.try_acquire("s3") is False
+        assert limiter.try_acquire("s1") is False
+
+        # Once active buckets expire, s3 is admitted cleanly.
+        now = 15.0
         assert limiter.try_acquire("s3") is True
-        assert limiter.try_acquire("s1") is True
 
         limiter.reset()
         assert limiter.try_acquire("s2") is True
