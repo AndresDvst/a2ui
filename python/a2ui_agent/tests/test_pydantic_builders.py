@@ -721,10 +721,14 @@ def test_static_typechecker_compiler_rejections():
     except ImportError:
         pytest.skip("mypy is not installed in the environment")
 
-    preamble = (
-        "from a2ui.builder.v0_9 import Button, Text\n"
-        "from a2ui.builder.v0_9 import event\n"
+    preamble = "from a2ui.builder.v0_9 import Action, ActionEvent, Button, Text\n"
+
+    valid_code = (
+        'b = Button(child=Text(text="Hi"),'
+        ' action=Action(event=ActionEvent(name="click")))'
     )
+    ok_report, _, ok_status = mypy.api.run(["-c", preamble + valid_code])
+    assert ok_status == 0, f"{valid_code}\n{ok_report}"
 
     cases = [
         (
@@ -800,3 +804,107 @@ def test_accessibility_attributes_match_the_v0_9_1_schema():
         "call": "localizedLabel",
         "args": {"key": "save"},
     }
+
+
+def test_id_collision_fixes_and_component_tree_roundtrip_guardrails():
+    """Verifies all four ID collision fixes, ComponentTree preserve_ids/dangling, and required null serialization."""
+    from typing import Literal, Optional
+
+    from a2ui.builder.v0_9 import (
+        CheckBox,
+        ComponentBuilderNode,
+        FormatString,
+        Icon,
+        Slider,
+        Tabs,
+    )
+    from a2ui.builder.v0_9 import models as v0_9_models
+    from a2ui.builder.v0_9.catalogs import basic as v0_9_basic
+    from a2ui.core import A2uiValidationError
+
+    # 1. Multi-root sequences with root_id=None get distinct root_0/root_1 scopes
+    # and deduplicate shared DAG children across roots.
+    shared = Text(text="Shared")
+    multi = flatten_component_tree([Card(child=shared), Card(child=shared)])
+    ids = [c["id"] for c in multi]
+    assert len(ids) == len(set(ids)) == 3
+    assert "root_0" in ids and "root_1" in ids
+
+    # 2. Duplicate explicit sibling preferred_id raises A2uiValidationError.
+    with pytest.raises(A2uiValidationError, match="Duplicate explicit component id"):
+        flatten_component_tree(
+            Column(children=[Text(id="dup", text="A"), Text(id="dup", text="B")])
+        )
+
+    # 3. ComponentRef reserves its ID in Pass 1 so auto-allocated children avoid it.
+    comps_with_ref = flatten_component_tree(
+        Column(
+            id="box",
+            children=[ComponentRef(id="box__text_1"), Text(text="Fresh")],
+        )
+    )
+    emitted_ids = [c["id"] for c in comps_with_ref]
+    assert "box__text_1" not in emitted_ids
+    assert "box__text_2" in emitted_ids
+
+    # 4. reserved_ids blocks auto-allocated IDs from colliding with external siblings.
+    comps_reserved = flatten_component_tree(
+        Card(id="m1", child=Text(text="Inner")),
+        reserved_ids={"m1__text_1"},
+    )
+    assert [c["id"] for c in comps_reserved] == ["m1__text_2", "m1"]
+
+    # 5. ComponentTree preserves explicit wire IDs verbatim (no double-prefixing)
+    # and flattens root + dangling_components in one shared FlattenContext.
+    shared_leaf = Text(id="leaf_shared", text="Shared")
+    tree = ComponentTree(
+        root=Card(id="root", child=Column(id="root__col", children=[shared_leaf])),
+        dangling_components=[
+            Card(id="orphan_card", child=shared_leaf),
+            Text(text="Anon orphan"),
+        ],
+        surface_id="s1",
+        catalog_id=v0_9_basic.CATALOG_ID,
+    )
+    assert tree.catalog_id == v0_9_basic.CATALOG_ID
+    tree_flat = tree.flatten()
+    tree_ids = [c["id"] for c in tree_flat]
+    assert "root__col" in tree_ids
+    assert "root__root__col" not in tree_ids
+    assert tree_ids.count("leaf_shared") == 1
+    assert "orphan_card" in tree_ids
+    assert len(tree_ids) == len(set(tree_ids)) == 5
+
+    # ComponentTree with root=None and only dangling_components.
+    dangling_only = ComponentTree(
+        root=None,
+        dangling_components=[Text(id="a", text="A"), Text(id="b", text="B")],
+    )
+    assert [c["id"] for c in dangling_only.flatten()] == ["a", "b"]
+
+    # 6. Required nullable fields serialize None as JSON null while optional None is omitted.
+    class NullableWidget(ComponentBuilderNode):
+        component: Literal["NullableWidget"] = "NullableWidget"
+        note: Optional[str]
+        optional_hint: Optional[str] = None
+
+    flat_nullable = flatten_component_tree(NullableWidget(id="nw1", note=None))
+    assert flat_nullable == [{"component": "NullableWidget", "id": "nw1", "note": None}]
+
+    # 7. Strict* enforcement on Dynamic* aliases, schema constraints, Icon.name,
+    # registry metadata, and v0_9.models.__all__.
+    with pytest.raises(ValidationError):
+        Text(text=123)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        Slider(max=10, value=True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        CheckBox(label="ok", value=1)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        Tabs(tabs=[])
+    with pytest.raises(ValidationError):
+        Icon(name=FormatString(value="star"))  # type: ignore[arg-type]
+
+    assert v0_9_basic.CATALOG_ID.endswith("catalog.json")
+    assert v0_9_basic.CATALOG_COMPONENTS["Text"] is Text
+    assert "DynamicString" in v0_9_models.__all__
+    assert "OPEN_ENUM_CONTEXT" in v0_9_basic.__all__

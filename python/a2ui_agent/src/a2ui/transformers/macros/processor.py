@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence as AbcSequence
+from collections.abc import Mapping, Sequence as AbcSequence, Set as AbstractSet
 from enum import Enum
 import inspect
 import types
@@ -674,6 +674,7 @@ class _MacroProcessor:
         root_id: str | None,
         effective_family: MacroVersionFamily | None,
         use_v1_0: bool,
+        reserved_ids: AbstractSet[str] | None = None,
     ) -> list[dict[str, Any]]:
         if isinstance(result, (str, bytes)):
             raise TypeError(
@@ -718,7 +719,9 @@ class _MacroProcessor:
                 f" expected v{effective_family}."
             )
 
-        flattened = flatten_component_tree(root_node, root_id=root_id)
+        flattened = flatten_component_tree(
+            root_node, root_id=root_id, reserved_ids=reserved_ids
+        )
         if use_v1_0 or "1.0" in node_versions:
             _validate_v1_0_macro_name(macro_name)
             for comp in flattened:
@@ -740,6 +743,7 @@ class _MacroProcessor:
         instance_id: str | None = None,
         *,
         protocol_version: str | None = None,
+        reserved_ids: AbstractSet[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Executes a synchronous macro by name and returns flat component dicts.
 
@@ -749,6 +753,8 @@ class _MacroProcessor:
             instance_id: The ID assigned to this macro component instance
                 (becomes the root component ID).
             protocol_version: Optional envelope protocol version (e.g. ``"1.0"``).
+            reserved_ids: Optional set of sibling component IDs that auto-allocated
+                descendant IDs must avoid.
 
         Returns:
             List of standard A2UI component dictionaries ready for ``updateComponents``.
@@ -774,6 +780,7 @@ class _MacroProcessor:
             root_id=instance_id,
             effective_family=effective_family,
             use_v1_0=use_v1_0,
+            reserved_ids=reserved_ids,
         )
 
     async def _aexpand(
@@ -783,6 +790,7 @@ class _MacroProcessor:
         instance_id: str | None = None,
         *,
         protocol_version: str | None = None,
+        reserved_ids: AbstractSet[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Executes a synchronous or async macro by name and returns flat component dicts.
 
@@ -801,6 +809,7 @@ class _MacroProcessor:
             root_id=instance_id,
             effective_family=effective_family,
             use_v1_0=use_v1_0,
+            reserved_ids=reserved_ids,
         )
 
 

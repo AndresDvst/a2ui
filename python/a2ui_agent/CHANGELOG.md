@@ -21,6 +21,19 @@
   `ExpressFormat`, `DirectJsonFormat`, and `MacroExpander` so declared
   `accessibility` and required or optional `checks: Sequence[CheckRule]`
   parameters bind cleanly instead of colliding with v1.0 envelope mixins.
+- Fix builder ID collisions and round-trip guardrails: scope multi-root
+  sequences with `root_id=None` as `root_0`, `root_1`, ... inside a shared
+  flattening context, reject duplicate explicit sibling IDs with
+  `A2uiValidationError`, reserve `ComponentRef` IDs during Pass 1, accept
+  `reserved_ids` in `flatten_component_tree` (passed by `MacroExpander` to avoid
+  sibling collisions), add `preserve_ids` and `dangling_components` /
+  `catalog_id` to `ComponentTree`, preserve required nullable `None` values as
+  JSON `null`, emit strict `Dynamic*` aliases, schema constraints (`Slider.steps`
+  `int >= 1`, `Tabs.tabs` `min_length=1`, `DateTimeInput.min`/`max`
+  `DynamicString`), `CATALOG_ID`, and `CATALOG_COMPONENTS` in generated basic
+  catalog builders, remove erroneous `FunctionCall` from `Icon.name`, and add
+  complete `__all__` exports to `a2ui.builder.v0_9.models` and generated
+  catalogs.
 - `resolve_catalogs` reads the capabilities of v0.9 and v0.9.1 catalogs from
   the `v0.9.1` entry, falling back to `v0.9` when `v0.9.1` is absent or
   activates no catalog. When a renderer sends both entries, both are validated,

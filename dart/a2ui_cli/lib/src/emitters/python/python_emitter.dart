@@ -54,7 +54,7 @@ const _lineWidth = 88;
 /// The list is fixed rather than computed from usage: a catalog module is the
 /// single import an author needs, so it re-exports the runtime vocabulary even
 /// when this particular catalog happens not to reference part of it.
-const _runtimeImports = <String>[
+List<String> _runtimeImportsFor(bool isV1) => <String>[
   'AccessibilityAttributes',
   'Action',
   'ActionEvent',
@@ -66,11 +66,19 @@ const _runtimeImports = <String>[
   'ComponentRef',
   'ComponentTree',
   'DataBinding',
+  'DynamicBoolean',
   'DynamicChildList',
+  'DynamicNumber',
+  'DynamicString',
+  'DynamicStringList',
+  'DynamicValue',
+  if (isV1) 'Extensions',
   'FunctionCall',
   'IdAllocator',
   'OPEN_ENUM',
+  'OPEN_ENUM_CONTEXT',
   'flatten_component_tree',
+  if (isV1) 'set_surface_extensions',
 ];
 
 const _sectionRule =
@@ -136,6 +144,13 @@ String _docstring(String text) {
 String _pyString(String value) =>
     '"${value.replaceAll(r'\', r'\\').replaceAll('"', r'\"')}"';
 
+String _pyLiteral(Object value) {
+  if (value is String) return _pyString(value);
+  if (value is bool) return value ? 'True' : 'False';
+  if (value is num) return value.toString();
+  return _pyString(value.toString());
+}
+
 /// Renders a JSON schema default as a Python literal, or null if unsupported.
 String? _pyDefault(Object? value) {
   if (value == null) return null;
@@ -175,6 +190,13 @@ class PythonEmitter {
     : baseImport = baseImport ?? _resolveDefaultBaseImport(catalog.specVersion),
       catalogName = catalogName ?? extractCatalogName(catalog.catalogId);
 
+  bool get _isV1 =>
+      (A2uiProtocolVersion.tryParseSemVer(catalog.specVersion) ??
+          A2uiProtocolVersion.v0_9_1) ==
+      A2uiProtocolVersion.v1_0;
+
+  List<String> get _runtimeImports => _runtimeImportsFor(_isV1);
+
   String generate() {
     final Map<String, String> functionClasses = _functionClassNames();
     final String body = <String>[
@@ -182,6 +204,7 @@ class PythonEmitter {
       if (catalog.objectModels.isNotEmpty) _objectModelSection(),
       if (catalog.components.isNotEmpty) _componentSection(),
       if (catalog.functions.isNotEmpty) _functionSection(functionClasses),
+      _registrySection(),
     ].join('\n\n\n');
 
     final blocks = <String>[
@@ -236,6 +259,7 @@ class PythonEmitter {
     '"""',
     '',
     '__a2ui_codegen__ = "a2ui_cli"',
+    'CATALOG_ID = ${_pyString(catalog.catalogId)}',
   ].join('\n');
 
   /// Emits the import block, listing only names the generated body mentions.
@@ -299,8 +323,11 @@ class PythonEmitter {
 
   /// Emits `Name = Annotated[Literal[...], OPEN_ENUM]`, wrapped when it is
   /// long.
-  String _enumAlias(String name, List<String> values) {
-    final List<String> rendered = values.map(_pyString).toList();
+  String _enumAlias(String name, List<Object> values) {
+    if (values.any((v) => v is double)) {
+      return '$name = Annotated[float | int | str | bool, OPEN_ENUM]';
+    }
+    final List<String> rendered = values.map(_pyLiteral).toList();
     final oneLine =
         '$name = Annotated[Literal[${rendered.join(', ')}], OPEN_ENUM]';
     if (oneLine.length <= _lineWidth) return oneLine;
@@ -437,10 +464,22 @@ class PythonEmitter {
     final String pyType = typeToPython(prop.type);
     final String? alias = pyName == rawName ? null : rawName;
     final String? defaultLiteral = _pyDefault(prop.defaultValue);
+    final bool isNumericPrimitive =
+        prop.type is PrimitiveType &&
+        ((prop.type as PrimitiveType).primitive == PrimitiveKind.integer ||
+            (prop.type as PrimitiveType).primitive == PrimitiveKind.float);
+    final isList = prop.type is ListType;
+    final bool hasConstraints =
+        (isNumericPrimitive &&
+            (prop.minimum != null || prop.maximum != null)) ||
+        (isList && (prop.minItems != null || prop.maxItems != null));
+    final annotation = (!prop.isRequired || prop.isNullable)
+        ? 'Optional[$pyType]'
+        : pyType;
 
-    if (alias == null) {
-      if (prop.isRequired) return '    $pyName: $pyType';
-      return '    $pyName: Optional[$pyType] = ${defaultLiteral ?? 'None'}';
+    if (alias == null && !hasConstraints) {
+      if (prop.isRequired) return '    $pyName: $annotation';
+      return '    $pyName: $annotation = ${defaultLiteral ?? 'None'}';
     }
 
     final args = <String>[
@@ -451,10 +490,13 @@ class PythonEmitter {
           'validation_alias=AliasChoices("@checks", "checks")'
         else
           'validation_alias="@checks"',
-      ] else
+      ] else if (alias != null)
         'alias=${_pyString(rawName)}',
+      if (isNumericPrimitive && prop.minimum != null) 'ge=${prop.minimum}',
+      if (isNumericPrimitive && prop.maximum != null) 'le=${prop.maximum}',
+      if (isList && prop.minItems != null) 'min_length=${prop.minItems}',
+      if (isList && prop.maxItems != null) 'max_length=${prop.maxItems}',
     ];
-    final annotation = prop.isRequired ? pyType : 'Optional[$pyType]';
     final oneLine = '    $pyName: $annotation = Field(${args.join(', ')})';
     if (oneLine.length <= _lineWidth) return oneLine;
 
@@ -607,16 +649,41 @@ class PythonEmitter {
   }
 
   // ---------------------------------------------------------------------------
-  // Exports
+  // Catalog Registry & Exports
   // ---------------------------------------------------------------------------
+
+  String _registrySection() {
+    final lines = <String>[
+      _sectionRule,
+      '# Catalog Registry',
+      _sectionRule,
+      '',
+    ];
+    if (catalog.components.isEmpty) {
+      lines.add(
+        'CATALOG_COMPONENTS: dict[str, type[ComponentBuilderNode]] = {}',
+      );
+    } else {
+      lines.add(
+        'CATALOG_COMPONENTS: dict[str, type[ComponentBuilderNode]] = {',
+      );
+      for (final String name in catalog.components.keys) {
+        lines.add('    ${_pyString(name)}: $name,');
+      }
+      lines.add('}');
+    }
+    return lines.join('\n');
+  }
 
   String _exportSection(Map<String, String> functionClasses) {
     final names = <String>[
+      'CATALOG_ID',
+      'CATALOG_COMPONENTS',
       ...catalog.enums.keys,
       ...catalog.objectModels.keys,
       ...catalog.components.keys,
       ...functionClasses.values,
-      ..._runtimeImports.where((n) => n != 'OPEN_ENUM'),
+      ..._runtimeImports,
     ];
 
     final lines = <String>[

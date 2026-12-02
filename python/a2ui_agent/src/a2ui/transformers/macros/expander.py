@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 import contextlib
 import copy
 from dataclasses import dataclass
@@ -1425,12 +1425,18 @@ class MacroExpander:
         depth: int = 0,
         active_macros: frozenset[str] = frozenset(),
         enclosing_catalog_id: str | None = None,
+        reserved_ids: AbstractSet[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Expands macro components in a flat component list."""
         if depth > ctx.max_depth:
             raise A2uiRecursionError(
                 f"Macro expansion exceeded maximum recursion depth of {ctx.max_depth}."
             )
+
+        known_ids: set[str] = set(reserved_ids) if reserved_ids else set()
+        for item in components:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                known_ids.add(item["id"])
 
         changed = False
         expanded: list[dict[str, Any]] = []
@@ -1451,6 +1457,11 @@ class MacroExpander:
                 continue
 
             changed = True
+            sibling_ids = (
+                known_ids - {inv.instance_id}
+                if inv.instance_id is not None
+                else set(known_ids)
+            )
 
             try:
                 expanded_macro = self.processor.expand(
@@ -1458,6 +1469,7 @@ class MacroExpander:
                     inv.params,
                     instance_id=inv.instance_id,
                     protocol_version=ctx.protocol_version,
+                    reserved_ids=sibling_ids,
                 )
                 _apply_envelope_fields(
                     comp,
@@ -1477,6 +1489,7 @@ class MacroExpander:
                     depth=depth + 1,
                     active_macros=active_macros | {inv.name},
                     enclosing_catalog_id=inv.effective_catalog_id or self.catalog_id,
+                    reserved_ids=sibling_ids,
                 )
             except Exception as exc:
                 expanded.extend(
@@ -1487,6 +1500,9 @@ class MacroExpander:
             else:
                 if depth == 0:
                     self._stamp_lowered_primitives(expanded_sub, ctx=ctx)
+                for emitted in expanded_sub:
+                    if isinstance(emitted, dict) and isinstance(emitted.get("id"), str):
+                        known_ids.add(emitted["id"])
                 expanded.extend(expanded_sub)
 
         return expanded if changed else components
@@ -1500,12 +1516,18 @@ class MacroExpander:
         active_macros: frozenset[str] = frozenset(),
         enclosing_catalog_id: str | None = None,
         semaphore: asyncio.Semaphore | None = None,
+        reserved_ids: AbstractSet[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Asynchronously expands macro components, running siblings concurrently."""
         if depth > ctx.max_depth:
             raise A2uiRecursionError(
                 f"Macro expansion exceeded maximum recursion depth of {ctx.max_depth}."
             )
+
+        known_ids: set[str] = set(reserved_ids) if reserved_ids else set()
+        for item in components:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                known_ids.add(item["id"])
 
         slots: list[list[dict[str, Any]]] = []
         pending: list[tuple[int, dict[str, Any], _ResolvedInvocation]] = []
@@ -1532,6 +1554,11 @@ class MacroExpander:
         async def _expand_resolved(
             comp: dict[str, Any], inv: _ResolvedInvocation
         ) -> list[dict[str, Any]]:
+            sibling_ids = (
+                known_ids - {inv.instance_id}
+                if inv.instance_id is not None
+                else set(known_ids)
+            )
             try:
                 # Acquire semaphore strictly around macro execution (not across recursive
                 # nested expansion) so max_concurrency=1 cannot deadlock on nested macros.
@@ -1543,6 +1570,7 @@ class MacroExpander:
                         inv.params,
                         instance_id=inv.instance_id,
                         protocol_version=ctx.protocol_version,
+                        reserved_ids=sibling_ids,
                     )
                 _apply_envelope_fields(
                     comp,
@@ -1563,6 +1591,7 @@ class MacroExpander:
                     active_macros=active_macros | {inv.name},
                     enclosing_catalog_id=inv.effective_catalog_id or self.catalog_id,
                     semaphore=semaphore,
+                    reserved_ids=sibling_ids,
                 )
             except Exception as exc:
                 return self._handle_expansion_error(

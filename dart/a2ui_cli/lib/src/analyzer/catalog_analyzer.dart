@@ -173,6 +173,18 @@ class CatalogAnalyzer {
     required bool isRequired,
   }) {
     final dynamic defaultValue = schema['default'];
+    final num? minimum = schema['minimum'] is num
+        ? schema['minimum'] as num
+        : null;
+    final num? maximum = schema['maximum'] is num
+        ? schema['maximum'] as num
+        : null;
+    final int? minItems = schema['minItems'] is int
+        ? schema['minItems'] as int
+        : null;
+    final int? maxItems = schema['maxItems'] is int
+        ? schema['maxItems'] as int
+        : null;
     final rawDescription = schema['description'] as String?;
 
     // Check REF pointer in description
@@ -293,50 +305,95 @@ class CatalogAnalyzer {
       }
     }
 
+    // Check allOf (e.g., DateTimeInput min/max wrapping DynamicString + if/then).
+    if (schema['allOf'] is List && (schema['allOf'] as List).isNotEmpty) {
+      for (final Object? branch in schema['allOf'] as List) {
+        if (branch is! Map) continue;
+        final branchMap = Map<String, dynamic>.from(branch);
+        if (branchMap.containsKey('if') &&
+            !branchMap.containsKey('type') &&
+            !branchMap.containsKey(r'$ref') &&
+            !branchMap.containsKey('enum') &&
+            !branchMap.containsKey('properties') &&
+            !branchMap.containsKey('oneOf') &&
+            !branchMap.containsKey('anyOf')) {
+          continue;
+        }
+        final PropertyDescriptor resolved = _analyzePropertySchema(
+          parentName,
+          propName,
+          branchMap,
+          isRequired: isRequired,
+        );
+        final bool isAny =
+            resolved.type is PrimitiveType &&
+            (resolved.type as PrimitiveType).primitive == PrimitiveKind.any;
+        if (!isAny) {
+          return PropertyDescriptor(
+            name: propName,
+            type: resolved.type,
+            description: cleanDescription ?? resolved.description,
+            defaultValue: defaultValue ?? resolved.defaultValue,
+            isRequired: isRequired,
+            isNullable: resolved.isNullable,
+            minimum: minimum ?? resolved.minimum,
+            maximum: maximum ?? resolved.maximum,
+            minItems: minItems ?? resolved.minItems,
+            maxItems: maxItems ?? resolved.maxItems,
+          );
+        }
+      }
+    }
+
     // Check enum
     if (schema['enum'] is List) {
-      final List<String> values = (schema['enum'] as List)
-          .map((e) => e.toString())
-          .toList();
-      var preferred = '$parentName${capitalize(propName)}';
-      if ((parentName == 'Row' || parentName == 'Column') &&
-          (propName == 'justify' || propName == 'align')) {
-        preferred = 'Flex${capitalize(propName)}';
+      final rawValues = schema['enum'] as List;
+      final bool hasNull = rawValues.any((e) => e == null);
+      final List<Object> values = rawValues.whereType<Object>().toList();
+      if (values.isNotEmpty) {
+        var preferred = '$parentName${capitalize(propName)}';
+        if ((parentName == 'Row' || parentName == 'Column') &&
+            (propName == 'justify' || propName == 'align')) {
+          preferred = 'Flex${capitalize(propName)}';
+        }
+
+        // The same enum reached through two components (Row.justify and
+        // Column.justify) is one type; only a different value set earns a
+        // different name.
+        var enumName = preferred;
+        var suffix = 2;
+        while (_reservedNames.contains(enumName)) {
+          final EnumType? existing = _enums[enumName];
+          if (existing != null && _sameValues(existing.values, values)) break;
+          enumName = '$preferred$suffix';
+          suffix++;
+        }
+
+        final enumType = EnumType(
+          name: enumName,
+          values: values,
+          description: cleanDescription,
+        );
+        _enums[enumName] = enumType;
+        _reservedNames.add(enumName);
+
+        return PropertyDescriptor(
+          name: propName,
+          type: enumType,
+          description: cleanDescription,
+          defaultValue: defaultValue,
+          isRequired: isRequired,
+          isNullable: hasNull,
+        );
       }
-
-      // The same enum reached through two components (Row.justify and
-      // Column.justify) is one type; only a different value set earns a
-      // different name.
-      var enumName = preferred;
-      var suffix = 2;
-      while (_reservedNames.contains(enumName)) {
-        final EnumType? existing = _enums[enumName];
-        if (existing != null && _sameValues(existing.values, values)) break;
-        enumName = '$preferred$suffix';
-        suffix++;
-      }
-
-      final enumType = EnumType(
-        name: enumName,
-        values: values,
-        description: cleanDescription,
-      );
-      _enums[enumName] = enumType;
-      _reservedNames.add(enumName);
-
-      return PropertyDescriptor(
-        name: propName,
-        type: enumType,
-        description: cleanDescription,
-        defaultValue: defaultValue,
-        isRequired: isRequired,
-      );
     }
 
     // Check anyOf / oneOf
     final Object? unionList = schema['anyOf'] ?? schema['oneOf'];
     if (unionList is List && unionList.isNotEmpty) {
-      var hasDataBindingOrFn = false;
+      var hasDataBinding = false;
+      var hasFunctionCall = false;
+      var hasNull = false;
       final baseTypes = <TypeDescriptor>[];
 
       for (final Object? item in unionList) {
@@ -349,20 +406,26 @@ class CatalogAnalyzer {
           final String itemDef = itemRef.isNotEmpty
               ? itemRef.split('/').last
               : '';
-          if (itemDef == 'DataBinding' ||
-              itemDef == 'FunctionCall' ||
-              itemDef == 'functionCall') {
-            hasDataBindingOrFn = true;
+          if (itemDef == 'DataBinding') {
+            hasDataBinding = true;
+          } else if (itemDef == 'FunctionCall' || itemDef == 'functionCall') {
+            hasFunctionCall = true;
+          } else if (itemMap['type'] == 'null') {
+            hasNull = true;
           } else {
-            final TypeDescriptor t = _analyzePropertySchema(
+            final PropertyDescriptor branchProp = _analyzePropertySchema(
               parentName,
               propName,
               itemMap,
               isRequired: false,
-            ).type;
-            if (t is! DynamicType &&
-                t is! DataBindingType &&
-                t is! ActionType) {
+            );
+            if (branchProp.isNullable) hasNull = true;
+            final TypeDescriptor t = branchProp.type;
+            if (t is DataBindingType) {
+              hasDataBinding = true;
+            } else if (t is FunctionCallType) {
+              hasFunctionCall = true;
+            } else if (t is! DynamicType && t is! ActionType) {
               baseTypes.add(t);
             }
           }
@@ -375,27 +438,66 @@ class CatalogAnalyzer {
         final TypeDescriptor base = baseTypes.length == 1
             ? baseTypes.first
             : UnionType(baseTypes);
+        final TypeDescriptor combined;
+        if (hasDataBinding && hasFunctionCall) {
+          combined = DynamicType(base);
+        } else if (hasDataBinding || hasFunctionCall) {
+          combined = UnionType([
+            ...baseTypes,
+            if (hasDataBinding) const DataBindingType(),
+            if (hasFunctionCall) const FunctionCallType(),
+          ]);
+        } else {
+          combined = base;
+        }
         return PropertyDescriptor(
           name: propName,
-          type: hasDataBindingOrFn ? DynamicType(base) : base,
+          type: combined,
           description: cleanDescription,
           defaultValue: defaultValue,
           isRequired: isRequired,
+          isNullable: hasNull,
+          minimum: minimum,
+          maximum: maximum,
+          minItems: minItems,
+          maxItems: maxItems,
         );
       }
-      if (hasDataBindingOrFn) {
+      if (hasDataBinding && hasFunctionCall) {
         return PropertyDescriptor(
           name: propName,
           type: const DynamicType(PrimitiveType(PrimitiveKind.any)),
           description: cleanDescription,
           defaultValue: defaultValue,
           isRequired: isRequired,
+          isNullable: hasNull,
+        );
+      }
+      if (hasDataBinding) {
+        return PropertyDescriptor(
+          name: propName,
+          type: const DataBindingType(),
+          description: cleanDescription,
+          defaultValue: defaultValue,
+          isRequired: isRequired,
+          isNullable: hasNull,
+        );
+      }
+      if (hasFunctionCall) {
+        return PropertyDescriptor(
+          name: propName,
+          type: const FunctionCallType(),
+          description: cleanDescription,
+          defaultValue: defaultValue,
+          isRequired: isRequired,
+          isNullable: hasNull,
         );
       }
     }
 
     // Check type
     final Object? typeRaw = schema['type'];
+    final bool isNullable = typeRaw is List && typeRaw.contains('null');
     final typeStr = typeRaw is List
         ? typeRaw.firstWhere((t) => t != 'null', orElse: () => 'any') as String?
         : typeRaw as String?;
@@ -406,16 +508,33 @@ class CatalogAnalyzer {
         description: cleanDescription,
         defaultValue: defaultValue,
         isRequired: isRequired,
+        isNullable: isNullable,
       );
     }
 
-    if (typeStr == 'integer' || typeStr == 'number') {
+    if (typeStr == 'integer') {
+      return PropertyDescriptor(
+        name: propName,
+        type: const PrimitiveType(PrimitiveKind.integer),
+        description: cleanDescription,
+        defaultValue: defaultValue,
+        isRequired: isRequired,
+        isNullable: isNullable,
+        minimum: minimum,
+        maximum: maximum,
+      );
+    }
+
+    if (typeStr == 'number') {
       return PropertyDescriptor(
         name: propName,
         type: const PrimitiveType(PrimitiveKind.float),
         description: cleanDescription,
         defaultValue: defaultValue,
         isRequired: isRequired,
+        isNullable: isNullable,
+        minimum: minimum,
+        maximum: maximum,
       );
     }
 
@@ -426,6 +545,7 @@ class CatalogAnalyzer {
         description: cleanDescription,
         defaultValue: defaultValue,
         isRequired: isRequired,
+        isNullable: isNullable,
       );
     }
 
@@ -446,6 +566,7 @@ class CatalogAnalyzer {
           description: cleanDescription,
           defaultValue: defaultValue,
           isRequired: isRequired,
+          isNullable: isNullable,
         );
       }
 
@@ -461,6 +582,9 @@ class CatalogAnalyzer {
           description: cleanDescription,
           defaultValue: defaultValue,
           isRequired: isRequired,
+          isNullable: isNullable,
+          minItems: minItems,
+          maxItems: maxItems,
         );
       }
 
@@ -476,6 +600,9 @@ class CatalogAnalyzer {
         description: cleanDescription,
         defaultValue: defaultValue,
         isRequired: isRequired,
+        isNullable: isNullable,
+        minItems: minItems,
+        maxItems: maxItems,
       );
     }
 
@@ -490,6 +617,7 @@ class CatalogAnalyzer {
         description: cleanDescription,
         defaultValue: defaultValue,
         isRequired: isRequired,
+        isNullable: isNullable,
       );
     }
 
@@ -499,6 +627,7 @@ class CatalogAnalyzer {
       description: cleanDescription,
       defaultValue: defaultValue,
       isRequired: isRequired,
+      isNullable: isNullable,
     );
   }
 
@@ -592,9 +721,11 @@ class CatalogAnalyzer {
   ///
   /// `Row.justify` and `Column.justify` list the same values in a different
   /// order. They are the same type, and a `Literal` does not care about order.
-  static bool _sameValues(List<String> a, List<String> b) {
+  static bool _sameValues(List<Object> a, List<Object> b) {
     if (a.length != b.length) return false;
-    return a.toSet().containsAll(b);
+    return a.every(
+      (x) => b.any((y) => x.runtimeType == y.runtimeType && x == y),
+    );
   }
 
   static bool _sameType(TypeDescriptor a, TypeDescriptor b) {
@@ -606,10 +737,10 @@ class CatalogAnalyzer {
       ) =>
         pa == pb,
       (
-        EnumType(values: final List<String> va),
-        EnumType(values: final List<String> vb),
+        EnumType(values: final List<Object> va),
+        EnumType(values: final List<Object> vb),
       ) =>
-        va.length == vb.length && va.toSet().containsAll(vb),
+        _sameValues(va, vb),
       (
         ComponentRefType(allowedComponents: final List<String> ca),
         ComponentRefType(allowedComponents: final List<String> cb),

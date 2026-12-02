@@ -16,7 +16,15 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict
+from typing import Any
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
 
 
 class BuilderBaseModel(BaseModel):
@@ -27,3 +35,23 @@ class BuilderBaseModel(BaseModel):
         arbitrary_types_allowed=False,
         validate_by_name=True,
     )
+
+    @model_serializer(mode="wrap")
+    def _preserve_required_none(
+        self,
+        handler: SerializerFunctionWrapHandler,
+        info: SerializationInfo,
+    ) -> dict[str, Any]:
+        """Preserves explicit ``None`` values on required nullable fields during ``exclude_none=True`` dumps."""
+        data: dict[str, Any] = handler(self)
+        if not info.exclude_none:
+            return data
+        for name, field_info in type(self).model_fields.items():
+            if field_info.is_required() and getattr(self, name) is None:
+                key = (
+                    (field_info.serialization_alias or field_info.alias or name)
+                    if info.by_alias
+                    else name
+                )
+                data[key] = None
+        return data
