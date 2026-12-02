@@ -41,7 +41,6 @@ from a2ui.experimental.decision import (
     DecisionModelError,
     DecisionQuestion,
     DefaultSecretFilter,
-    ExpressSurfaceSpec,
     MediaInputPart,
     MockDecisionModel,
     PointerSummary,
@@ -236,14 +235,6 @@ def test_bare_str_rejected_for_macro_constraints_and_express_surface_spec() -> N
         @macro(allowed_children="Text")  # type: ignore[arg-type]
         def _BadChildren(title: str) -> list[dict[str, Any]]:
             return [{"id": "root", "component": "Text", "text": title}]
-
-    with pytest.raises(TypeError, match="required_paths"):
-        ExpressSurfaceSpec(
-            id="card",
-            description="Card",
-            dsl='root = Text("hi")',
-            required_paths="/title",  # type: ignore[arg-type]
-        )
 
 
 def test_kernel_entry_points_emit_experimental_warning_and_suppress(
@@ -1179,29 +1170,15 @@ def test_prose_ending_in_a_file_name_is_not_a_media_url() -> None:
 
 
 def test_normalized_entropy_ignores_non_finite_and_underflowing_values() -> None:
-    # Any non-finite or negative entry fails closed to 0.0.
-    assert (
-        DecisionDistribution(
-            probabilities={"a": float("inf"), "b": 0.5, "c": 0.5}
-        ).normalized_entropy()
-        == 0.0
-    )
-    assert (
-        DecisionDistribution(
-            probabilities={"a": float("inf"), "b": 1.0}
-        ).normalized_entropy()
-        == 0.0
-    )
-    assert (
-        DecisionDistribution(
-            probabilities={"a": float("nan"), "b": 1.0}
-        ).normalized_entropy()
-        == 0.0
-    )
-    assert (
-        DecisionDistribution(probabilities={"a": -0.1, "b": 1.1}).normalized_entropy()
-        == 0.0
-    )
+    # Non-finite or negative entries are rejected on DecisionDistribution construction.
+    for bad in (
+        {"a": float("inf"), "b": 0.5, "c": 0.5},
+        {"a": float("inf"), "b": 1.0},
+        {"a": float("nan"), "b": 1.0},
+        {"a": -0.1, "b": 1.1},
+    ):
+        with pytest.raises(A2uiValidationError):
+            DecisionDistribution(probabilities=bad)
     assert (
         DecisionDistribution(probabilities={"a": 4.0, "b": 5e-324}).normalized_entropy()
         == 0.0
@@ -1297,3 +1274,121 @@ def test_inspect_pointers_handles_malformed_ipv6_url() -> None:
     pointers = inspect_pointers({"link": "http://[invalid/photo.png"})
     assert len(pointers) == 1
     assert pointers[0].path == "/link"
+
+
+def test_inspect_pointers_handles_cycles_without_exponential_blowup() -> None:
+    cyclic: dict[str, Any] = {}
+    cyclic["k0"] = cyclic
+    cyclic["k1"] = cyclic
+    pointers = inspect_pointers(cyclic)
+    assert [p.path for p in pointers] == ["/k0", "/k1"]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "bearer",
+        "jwt",
+        "pwd",
+        "pass",
+        "passcode",
+        "pin",
+        "otp",
+        "mfaCode",
+        "password1",
+        "userPassword123",
+        "socialSecurityNumber",
+        "tokens",
+        "sid",
+        "signature",
+        "hmac",
+        "ssh_key",
+        "accountNumber",
+        "routingNumber",
+        "csrf",
+        "connectionString",
+        "dsn",
+        "database_url",
+    ],
+)
+def test_default_secret_filter_catches_common_credential_keys(key: str) -> None:
+    payload = {key: "secret-val", "title": "safe"}
+    assert [p.path for p in inspect_pointers(payload)] == ["/title"]
+    assert redact_payload(payload) == {"title": "safe"}
+
+
+def test_redact_payload_drops_non_json_objects() -> None:
+    from dataclasses import dataclass
+
+    @dataclass
+    class _Creds:
+        api_key: str
+
+    payload: dict[str, Any] = {
+        "title": "ok",
+        "creds": _Creds(api_key="sk-123"),
+        "raw": b"secret-bytes",
+        "tags": {"a", "b"},
+        "items": ["keep", _Creds(api_key="sk-456"), b"bytes"],
+    }
+    redacted = redact_payload(payload)
+    assert redacted == {"title": "ok", "items": ["keep", None, None]}
+
+
+def test_exclude_normalizes_trailing_slash_and_root() -> None:
+    payload = {"internal": {"note": "x"}, "name": "n"}
+    assert redact_payload(payload, exclude=["/internal/"]) == {"name": "n"}
+    assert [p.path for p in inspect_pointers(payload, exclude=["/internal/"])] == [
+        "/name"
+    ]
+    assert redact_payload(payload, exclude=["/"]) == {}
+    assert inspect_pointers(payload, exclude=["/"]) == ()
+
+
+def test_catalog_decision_graph_v1_default_catalog_resolution() -> None:
+    basic = BasicCatalog("1.0")
+    cat_default = Catalog(
+        "https://example.com/default/v1",
+        "1.0",
+        components=[basic.components["Text"]],
+    )
+    cat_custom = Catalog(
+        "https://example.com/custom/v1",
+        "1.0",
+        components=[basic.components["Text"], basic.components["Card"]],
+    )
+
+    no_default = CatalogDecisionGraph([cat_default, cat_custom])
+    assert no_default.surface_catalog_id is None
+    assert no_default.get_component("Card") is None
+    assert no_default.get_component("Text") is None
+    assert (
+        no_default.get_component(("https://example.com/custom/v1", "Card")) is not None
+    )
+
+    with_default = CatalogDecisionGraph(
+        [cat_default, cat_custom],
+        default_catalog_id=cat_default.catalog_id,
+    )
+    assert with_default.surface_catalog_id == cat_default.catalog_id
+    assert with_default.get_component("Card") is None
+    text_spec = with_default.get_component("Text")
+    assert text_spec is not None and text_spec.catalog_id == cat_default.catalog_id
+    assert (
+        with_default.get_component(("https://example.com/custom/v1", "Card"))
+        is not None
+    )
+
+    with pytest.raises(A2uiValidationError, match="default_catalog_id"):
+        CatalogDecisionGraph(
+            [cat_default, cat_custom], default_catalog_id="https://missing/v1"
+        )
+
+
+def test_readme_contents_lists_all_public_exports() -> None:
+    import a2ui.experimental.decision as decision_pkg
+
+    readme_path = Path(__file__).resolve().parents[1] / "README.md"
+    readme_text = readme_path.read_text(encoding="utf-8")
+    missing = [name for name in decision_pkg.__all__ if f"`{name}`" not in readme_text]
+    assert not missing, f"README.md Contents is missing exported symbols: {missing}"

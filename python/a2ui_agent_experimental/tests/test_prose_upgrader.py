@@ -504,43 +504,49 @@ async def test_nan_probabilities_abstain_in_prose_upgrader() -> None:
         async def __call__(self, batch: DecisionBatch) -> list[DecisionAnswer]:
             return [self._custom[q.id] for q in batch.questions]
 
-    up_nan_gate = ProseSurfaceUpgrader(
-        _NanModel({
-            "gate:has_structured_content": DecisionAnswer(
+    async def _nan_gate_model(_batch: DecisionBatch) -> list[DecisionAnswer]:
+        return [
+            DecisionAnswer(
                 "gate:has_structured_content",
                 DecisionDistribution({"yes": float("nan"), "no": 0.1}),
             ),
-            "select:template": DecisionAnswer(
+            DecisionAnswer(
                 "select:template",
                 DecisionDistribution({"order_status": 0.95, "none": 0.05}),
             ),
-        }),
+        ]
+
+    up_nan_gate = ProseSurfaceUpgrader(
+        _nan_gate_model,
         DeterministicMockExtractor(),
         transport_catalogs=[basic],
         templates=[tmpl],
     )
-    r_gate = await up_nan_gate.upgrade("Order ORD-1 is Shipped.")
-    assert r_gate.abstained
-    assert "gate_threshold" in r_gate.reason
+    with pytest.raises(DecisionModelError) as gate_exc:
+        await up_nan_gate.upgrade("Order ORD-1 is Shipped.")
+    assert gate_exc.value.code == "DECISION_CONTRACT_ERROR"
 
-    up_nan_tmpl = ProseSurfaceUpgrader(
-        _NanModel({
-            "gate:has_structured_content": DecisionAnswer(
+    async def _nan_tmpl_model(_batch: DecisionBatch) -> list[DecisionAnswer]:
+        return [
+            DecisionAnswer(
                 "gate:has_structured_content",
                 DecisionDistribution({"yes": 0.95, "no": 0.05}),
             ),
-            "select:template": DecisionAnswer(
+            DecisionAnswer(
                 "select:template",
                 DecisionDistribution({"order_status": float("nan"), "none": 0.1}),
             ),
-        }),
+        ]
+
+    up_nan_tmpl = ProseSurfaceUpgrader(
+        _nan_tmpl_model,
         DeterministicMockExtractor(),
         transport_catalogs=[basic],
         templates=[tmpl],
     )
-    r_tmpl = await up_nan_tmpl.upgrade("Order ORD-1 is Shipped.")
-    assert r_tmpl.abstained
-    assert "min_template_confidence" in r_tmpl.reason
+    with pytest.raises(DecisionModelError) as tmpl_exc:
+        await up_nan_tmpl.upgrade("Order ORD-1 is Shipped.")
+    assert tmpl_exc.value.code == "DECISION_CONTRACT_ERROR"
 
 
 def test_prose_upgrader_fails_fast_on_unknown_catalog_multi_surface_and_bad_dsl() -> (

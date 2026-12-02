@@ -28,6 +28,7 @@ from a2ui.experimental.decision import (
     DecisionAnswer,
     DecisionBatch,
     DecisionDistribution,
+    DecisionModelError,
     MockDecisionModel,
     QuestionKind,
 )
@@ -871,46 +872,43 @@ async def test_nan_probabilities_abstain_and_prune_safely() -> None:
             self.batches.append(batch)
             return [self._custom[q.id] for q in batch.questions]
 
-    nan_variant_ev = GatedTemplateEvaluator(
-        _NanModel({
-            "gate:gate_t": DecisionAnswer(
+    async def _nan_variant_model(_batch: DecisionBatch) -> list[DecisionAnswer]:
+        return [
+            DecisionAnswer(
                 "gate:gate_t",
                 DecisionDistribution({"yes": float("nan"), "no": 0.0}),
             ),
-            "variant:mode": DecisionAnswer(
+            DecisionAnswer(
                 "variant:mode",
                 DecisionDistribution({"a": float("nan"), "b": 0.1}),
             ),
-        }),
+        ]
+
+    nan_variant_ev = GatedTemplateEvaluator(
+        _nan_variant_model,
         transport_catalogs=[basic],
         templates=[strict_spec],
     )
-    var_res = await nan_variant_ev.evaluate("strict", "Show", {"x": 1})
-    assert var_res.abstained
-    assert "min_confidence" in var_res.reason
-    assert var_res.decisions[0].chosen == "prune"
+    with pytest.raises(DecisionModelError) as var_exc:
+        await nan_variant_ev.evaluate("strict", "Show", {"x": 1})
+    assert var_exc.value.code == "DECISION_CONTRACT_ERROR"
 
-    nan_select_ev = GatedTemplateEvaluator(
-        _NanModel({
-            "select:template": DecisionAnswer(
+    async def _nan_select_model(_batch: DecisionBatch) -> list[DecisionAnswer]:
+        return [
+            DecisionAnswer(
                 "select:template",
                 DecisionDistribution({"strict": float("nan"), "none": 0.1}),
             ),
-            "gate:strict:gate_t": DecisionAnswer(
-                "gate:strict:gate_t",
-                DecisionDistribution({"yes": 0.9, "no": 0.1}),
-            ),
-            "variant:strict:mode": DecisionAnswer(
-                "variant:strict:mode",
-                DecisionDistribution({"a": 0.9, "b": 0.1}),
-            ),
-        }),
+        ]
+
+    nan_select_ev = GatedTemplateEvaluator(
+        _nan_select_model,
         transport_catalogs=[basic],
         templates=[strict_spec],
     )
-    sel_res = await nan_select_ev.select_and_evaluate("Show", {"x": 1})
-    assert sel_res.abstained
-    assert "min_confidence" in sel_res.reason
+    with pytest.raises(DecisionModelError) as sel_exc:
+        await nan_select_ev.select_and_evaluate("Show", {"x": 1})
+    assert sel_exc.value.code == "DECISION_CONTRACT_ERROR"
 
 
 def test_unknown_template_catalog_id_fails_fast_at_construction() -> None:
@@ -987,7 +985,7 @@ async def test_unknown_variant_option_raises_and_custom_catalog_child_slot_prune
         transport_catalogs=[basic],
         templates=[strict_spec],
     )
-    with pytest.raises(DecisionModelError, match="unknown variant") as exc_info:
+    with pytest.raises(DecisionModelError, match="unknown candidate") as exc_info:
         await ev.evaluate("strict_v", "Show", {"x": 1})
     assert exc_info.value.code == "DECISION_INVALID_OPTION"
 

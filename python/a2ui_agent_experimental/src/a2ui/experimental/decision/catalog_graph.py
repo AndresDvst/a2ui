@@ -20,7 +20,7 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
 
-from a2ui.core import CatalogApi
+from a2ui.core import A2uiValidationError, CatalogApi
 from a2ui.core.schema import ProtocolVersion
 from a2ui.utils import (
     CatalogSchemaInspector,
@@ -100,52 +100,72 @@ class CatalogDecisionGraph:
             None when multiple catalogs are combined.
     """
 
-    def __init__(self, catalogs: Sequence[CatalogApi]) -> None:
+    def __init__(
+        self,
+        catalogs: Sequence[CatalogApi],
+        *,
+        default_catalog_id: str | None = None,
+    ) -> None:
         """Initializes a catalog decision graph from one or more catalogs.
 
         Args:
             catalogs: Validated catalogs sharing a single protocol version.
+            default_catalog_id: Optional surface default catalog ID used to
+                resolve bare component names when multiple catalogs are present.
         """
-        self._init_from_catalogs(catalogs)
+        self._init_from_catalogs(catalogs, default_catalog_id=default_catalog_id)
 
-    def _init_from_catalogs(self, catalogs: Sequence[CatalogApi]) -> None:
+    def _init_from_catalogs(
+        self,
+        catalogs: Sequence[CatalogApi],
+        *,
+        default_catalog_id: str | None = None,
+    ) -> None:
         """Populates graph state without re-triggering `@experimental`."""
         inspectors: Mapping[str, CatalogSchemaInspector] = (
             CatalogSchemaInspector.for_catalogs(catalogs)
         )
+        if default_catalog_id is not None and default_catalog_id not in inspectors:
+            raise A2uiValidationError(
+                f"default_catalog_id {default_catalog_id!r} is not among the"
+                f" provided catalogs: {sorted(inspectors)}."
+            )
         self._catalogs: tuple[CatalogApi, ...] = tuple(catalogs)
         self.protocol_version: ProtocolVersion = next(
             iter(inspectors.values())
         ).protocol_version
-        self.surface_catalog_id: str | None = resolve_default_catalog_id(self._catalogs)
+        self.surface_catalog_id: str | None = (
+            default_catalog_id
+            if default_catalog_id is not None
+            else resolve_default_catalog_id(self._catalogs)
+        )
 
-        self._components: dict[str, ComponentNodeSpec] = {}
         self._components_by_key: dict[ComponentKey, ComponentNodeSpec] = {}
-        self._bare_name_counts: dict[str, int] = {}
         for catalog_id, inspector in inspectors.items():
             for comp_name in inspector.component_names():
                 spec = _extract_component_spec(inspector, comp_name)
                 self._components_by_key[(catalog_id, comp_name)] = spec
-                self._bare_name_counts[comp_name] = (
-                    self._bare_name_counts.get(comp_name, 0) + 1
-                )
-                self._components.setdefault(comp_name, spec)
 
     def get_component(self, name: str | ComponentKey) -> ComponentNodeSpec | None:
         """Returns the `ComponentNodeSpec` for `name` or `(catalog_id, name)`, or None.
+
+        In A2UI v1.0, bare component names resolve only against the surface's
+        default catalog (`surface_catalog_id`). When multiple catalogs are
+        combined without `default_catalog_id`, bare-name lookup returns None
+        and callers must pass a qualified `(catalog_id, name)` tuple.
 
         Args:
             name: Bare component type name or qualified `(catalog_id, name)` key.
 
         Returns:
-            The matching `ComponentNodeSpec`, or None if absent or ambiguous by
-            bare name.
+            The matching `ComponentNodeSpec`, or None if absent or if a bare
+            name is requested with no default catalog configured.
         """
         if isinstance(name, tuple):
             return self._components_by_key.get(name)
-        if self._bare_name_counts.get(name, 0) > 1:
+        if self.surface_catalog_id is None:
             return None
-        return self._components.get(name)
+        return self._components_by_key.get((self.surface_catalog_id, name))
 
     def get_component_by_key(self, key: ComponentKey) -> ComponentNodeSpec | None:
         """Returns the `ComponentNodeSpec` for qualified `(catalog_id, name)`."""
@@ -163,8 +183,10 @@ class CatalogDecisionGraph:
 
 def _build_catalog_decision_graph(
     catalogs: Sequence[CatalogApi],
+    *,
+    default_catalog_id: str | None = None,
 ) -> CatalogDecisionGraph:
     """Internal undecorated factory for `CatalogDecisionGraph`."""
     graph = object.__new__(CatalogDecisionGraph)
-    graph._init_from_catalogs(catalogs)
+    graph._init_from_catalogs(catalogs, default_catalog_id=default_catalog_id)
     return graph
