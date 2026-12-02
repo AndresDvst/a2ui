@@ -16,6 +16,16 @@
   onto non-checkable registered base components. Recommended migration: pass
   `on_error="passthrough"` explicitly if legacy fallback behavior is needed
   ([#2748](https://github.com/a2ui-project/a2ui/issues/2748)).
+- Add `TransformerPipeline`, `MessageTransformer`, `CatalogMessageTransformer`,
+  `BoundCatalogMessageTransformer`, `AsyncResponseStream`, and optional
+  `catalog_id` scoping on `ComponentPruningTransformer` /
+  `FunctionPruningTransformer`. Integrate `transformers` / `transformer_factory`
+  into `A2uiGenerator` and `A2uiRequestProcessor` (`inference_catalogs`,
+  `bound_pipeline`, two-stage `parse_response` / `aparse_response`,
+  `open_stream`, and `aopen_stream`), making `MacroExpander` plug cleanly into
+  multi-catalog agents with immutable per-session binding, transactional
+  multi-turn state, and macro-safe Express/Direct JSON streaming
+  ([#2865](https://github.com/a2ui-project/a2ui/issues/2865)).
 - Fix `MacroExpander` v1.0 runtime bugs: preserve explicit `None` values
   (`UpdateDataModel(value=None)`, `AgentFunctionResponse(value=None)`) via
   `to_message_dicts`, recursively stamp owning `catalogId` onto nested v1.0

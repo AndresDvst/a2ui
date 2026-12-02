@@ -221,11 +221,64 @@ class RendererState:
         # a position in the log, and undoing one reverts the log to it.
         self._log: list[_Undo] = []
         self._open = 0
+        # Transactional map of surfaceId -> inference catalogId (or None for
+        # defaultless v1.0 surfaces) recorded before transformer lowering so
+        # multi-turn canvas processors remember macro-sidecar surface defaults.
+        self._inference_surface_catalogs: dict[str, str | None] = {}
 
     @property
     def catalogs(self) -> list[CatalogApi]:
         """The active catalogs in priority order."""
         return list(self._catalogs)
+
+    @property
+    def inference_surface_catalogs(self) -> dict[str, str | None]:
+        """Inference-layer default catalogId per active surface (None for defaultless v1.0 surfaces)."""
+        return dict(self._inference_surface_catalogs)
+
+    def record_inference_surface_catalogs(self, payload: _MessagePayload) -> None:
+        """Records inference-layer surface catalog defaults transactionally.
+
+        Called before message lowering so multi-turn canvas sessions that build
+        a fresh ``A2uiRequestProcessor`` per turn retain each surface's
+        inference ``catalogId``. Participates in ``transaction()`` rollback.
+        """
+        for message in _extract_messages(payload):
+            cs = message.get("createSurface")
+            if isinstance(cs, Mapping):
+                sid = cs.get("surfaceId")
+                if isinstance(sid, str):
+                    raw_cid = cs.get("catalogId")
+                    cid = raw_cid if isinstance(raw_cid, str) and raw_cid else None
+                    self._set_inference_surface_catalog(sid, cid)
+            ds = message.get("deleteSurface")
+            if isinstance(ds, Mapping):
+                sid = ds.get("surfaceId")
+                if isinstance(sid, str):
+                    self._clear_inference_surface_catalog(sid)
+
+    def _set_inference_surface_catalog(
+        self, surface_id: str, catalog_id: str | None
+    ) -> None:
+        had_key = surface_id in self._inference_surface_catalogs
+        previous = self._inference_surface_catalogs.get(surface_id)
+        self._inference_surface_catalogs[surface_id] = catalog_id
+
+        def undo() -> None:
+            if had_key:
+                self._inference_surface_catalogs[surface_id] = previous
+            else:
+                self._inference_surface_catalogs.pop(surface_id, None)
+
+        self._record(undo)
+
+    def _clear_inference_surface_catalog(self, surface_id: str) -> None:
+        if surface_id not in self._inference_surface_catalogs:
+            return
+        previous = self._inference_surface_catalogs.pop(surface_id)
+        self._record(
+            lambda: self._inference_surface_catalogs.__setitem__(surface_id, previous)
+        )
 
     @property
     def surface_ids(self) -> list[str]:
@@ -988,14 +1041,36 @@ class _PayloadState(RendererState):
     def __init__(
         self,
         catalogs: Sequence[CatalogApi],
-        surface_catalog_ids: Mapping[str, str] | None = None,
+        surface_catalog_ids: Mapping[str, str | None] | None = None,
     ) -> None:
         super().__init__(catalogs)
-        self._surface_catalog_ids = dict(surface_catalog_ids or {})
+        self._surface_catalog_ids: dict[str, str | None] = dict(
+            surface_catalog_ids or {}
+        )
+
+    def _placeholder(
+        self, surface_id: str, catalog: CatalogApi, message: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        if (
+            surface_id in self._surface_catalog_ids
+            and self._surface_catalog_ids[surface_id] is None
+            and is_at_least_version(self._protocol_version, ProtocolVersion.V1_0)
+        ):
+            return {
+                "version": message["version"],
+                "createSurface": {"surfaceId": surface_id},
+            }
+        return super()._placeholder(surface_id, catalog, message)
 
     def _placeholder_catalogs(
         self, surface_id: str, updates: list[dict[str, Any]]
     ) -> list[CatalogApi]:
+        if (
+            surface_id in self._surface_catalog_ids
+            and self._surface_catalog_ids[surface_id] is None
+            and is_at_least_version(self._protocol_version, ProtocolVersion.V1_0)
+        ):
+            return [self._catalogs[0]]
         catalog_id = self._surface_catalog_ids.get(surface_id)
         if catalog_id is None:
             return super()._placeholder_catalogs(surface_id, updates)
@@ -1008,6 +1083,12 @@ class _PayloadState(RendererState):
         return candidates
 
     def _assumed_surface_home(self, surface_id: str) -> _NestedCallHome:
+        if (
+            surface_id in self._surface_catalog_ids
+            and self._surface_catalog_ids[surface_id] is None
+            and is_at_least_version(self._protocol_version, ProtocolVersion.V1_0)
+        ):
+            return _NestedCallHome(None, surface_id)
         catalog_id = self._surface_catalog_ids.get(surface_id)
         if catalog_id is None:
             return super()._assumed_surface_home(surface_id)
@@ -1018,6 +1099,15 @@ class _PayloadState(RendererState):
             f"Surface '{surface_id}' uses catalog '{catalog_id}', which"
             " isn't one of the active catalogs."
         )
+
+
+def create_stateless_state(
+    catalogs: Sequence[CatalogApi],
+    *,
+    surface_catalog_ids: Mapping[str, str | None] | None = None,
+) -> RendererState:
+    """Creates a stateless ``RendererState`` that assumes pre-existing surfaces."""
+    return _PayloadState(catalogs, surface_catalog_ids)
 
 
 def validate_payload(

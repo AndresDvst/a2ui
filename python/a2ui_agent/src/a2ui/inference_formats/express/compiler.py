@@ -21,7 +21,7 @@ v0.9.1 or v1.0).
 The grammar for A2UI Express is defined in Express.g4.
 """
 
-from collections.abc import Container, Iterable, Sequence
+from collections.abc import Collection, Container, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 import json
 import re
@@ -871,10 +871,14 @@ class ExpressScopeSession:
         *,
         surface_id: str = "default_surface",
         version: str | None = None,
+        hold_unresolved_components: Collection[str] = (),
     ) -> None:
         self.compiler = compiler
         self.surface_id = surface_id
         self.version = version or compiler.version
+        self._hold_unresolved_components: frozenset[str] = frozenset(
+            hold_unresolved_components
+        )
         self._scope_states: dict[int, _ScopeStreamState] = {}
         self._emitted_units: set[int] = set()
         self.has_emitted: bool = False
@@ -1230,6 +1234,20 @@ class ExpressScopeSession:
                     has_pending = True
                     continue
                 var_comps = [comp_dict, *ctx.extra_components] if comp_dict else []
+                if (
+                    ctx.allow_pending
+                    and self._hold_unresolved_components
+                    and any(
+                        c.get("component") in self._hold_unresolved_components
+                        for c in var_comps
+                    )
+                    and any(dep not in scope.raw_symbols for dep in ctx.referenced_vars)
+                ):
+                    ctx.extra_components = []
+                    ctx.inline_counter = prev_inline
+                    ctx.used_ids = prev_used_ids
+                    has_pending = True
+                    continue
                 ctx.extra_components = []
                 deps = {
                     dep: self._dep_snapshot(scope, dep, ctx)

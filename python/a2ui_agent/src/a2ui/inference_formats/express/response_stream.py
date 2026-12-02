@@ -332,6 +332,8 @@ def heal_progressive_fragment(
     fragment: str,
     helpers: Mapping[str, CatalogSchemaHelper],
     progressive_keys: Set[str],
+    *,
+    non_progressive_components: Set[str] = frozenset(),
 ) -> str | None:
     """Heals an unclosed progressive string literal at the tail of `fragment`."""
     if not progressive_keys or not fragment.strip():
@@ -343,7 +345,13 @@ def heal_progressive_fragment(
     content = fragment[str_start:]
     if _is_url_like(content):
         return None
-    if not _is_progressive_slot(fragment, calls, helpers, progressive_keys):
+    if not _is_progressive_slot(
+        fragment,
+        calls,
+        helpers,
+        progressive_keys,
+        non_progressive_components=non_progressive_components,
+    ):
         return None
     healed = fragment
     if not is_raw and _has_odd_trailing_backslashes(healed):
@@ -452,6 +460,8 @@ def _is_progressive_slot(
     calls: list[_OpenCallFrame],
     helpers: Mapping[str, CatalogSchemaHelper],
     progressive_keys: Set[str],
+    *,
+    non_progressive_components: Set[str] = frozenset(),
 ) -> bool:
     if not calls:
         # A data path heals when its last segment names a progressive key, as a
@@ -460,6 +470,10 @@ def _is_progressive_slot(
         if match is None:
             return False
         return match.group("path").rstrip("/").rsplit("/", 1)[-1] in progressive_keys
+    if non_progressive_components and any(
+        frame.name in non_progressive_components for frame in calls
+    ):
+        return False
     frame = calls[-1]
     if not frame.name:
         return False
@@ -583,6 +597,8 @@ class ExpressResponseStream(ResponseStream[PartT], Generic[PartT]):
         state: RendererState | None = None,
         progressive_keys: Collection[str] | None = None,
         after_rejected_block: Literal["end", "continue"] = "end",
+        non_progressive_components: Collection[str] = (),
+        initial_surfaces: Collection[str] | None = None,
     ) -> None:
         self._parser = parser
         self._compiler = ExpressCompiler(parser.catalogs, version=parser.version)
@@ -594,6 +610,11 @@ class ExpressResponseStream(ResponseStream[PartT], Generic[PartT]):
             if progressive_keys is not None
             else parser.progressive_keys
         )
+        self._non_progressive_components: frozenset[str] = frozenset(
+            non_progressive_components
+        )
+        self._extra_initial_surfaces: frozenset[str] = frozenset(initial_surfaces or ())
+        self._block_close_indices: list[int] = []
         self._closed = False
         self._held = ""
         self._text = TextRun()
@@ -605,7 +626,9 @@ class ExpressResponseStream(ResponseStream[PartT], Generic[PartT]):
         self._scan_pos = 0
         self._last_compiled_prefix = ""
         self._touched: dict[str, None] = {}
-        self._initial_surfaces: frozenset[str] = frozenset(self._state.surface_ids)
+        self._initial_surfaces: frozenset[str] = (
+            frozenset(self._state.surface_ids) | self._extra_initial_surfaces
+        )
         self._session = self._new_session()
 
     def _new_session(self) -> ExpressScopeSession:
@@ -613,7 +636,14 @@ class ExpressResponseStream(ResponseStream[PartT], Generic[PartT]):
             self._compiler,
             surface_id=self._parser.surface_id,
             version=self._parser.version,
+            hold_unresolved_components=self._non_progressive_components,
         )
+
+    def _reject_open_block(self) -> None:
+        """Marks the currently open block rejected so remaining chunks in it are skipped."""
+        if self._in_block:
+            self._rejected = True
+            self._state.mark_checked(self._touched)
 
     def _reset_block(self) -> None:
         self._block = ""
@@ -621,7 +651,9 @@ class ExpressResponseStream(ResponseStream[PartT], Generic[PartT]):
         self._rejected = False
         self._last_compiled_prefix = ""
         self._touched = {}
-        self._initial_surfaces = frozenset(self._state.surface_ids)
+        self._initial_surfaces = (
+            frozenset(self._state.surface_ids) | self._extra_initial_surfaces
+        )
         self._session = self._new_session()
 
     @property
@@ -635,6 +667,7 @@ class ExpressResponseStream(ResponseStream[PartT], Generic[PartT]):
     def feed(self, chunk: str) -> list[PartT]:
         if self._closed:
             raise ValueError("The response stream is closed.")
+        self._block_close_indices = []
         parts: list[StreamPart] = []
         try:
             self._feed(chunk, parts)
@@ -647,6 +680,7 @@ class ExpressResponseStream(ResponseStream[PartT], Generic[PartT]):
         if self._closed:
             return []
         self._closed = True
+        self._block_close_indices = []
         parts: list[StreamPart] = []
         try:
             if not self._wrapped:
@@ -654,6 +688,7 @@ class ExpressResponseStream(ResponseStream[PartT], Generic[PartT]):
                     self._read_block(
                         parts, lambda: self._finish_block(parts, len(self._block))
                     )
+                    self._block_close_indices.append(len(parts))
                 return cast("list[PartT]", parts)
             if self._in_block:
                 if not self._rejected:
@@ -753,6 +788,7 @@ class ExpressResponseStream(ResponseStream[PartT], Generic[PartT]):
         remaining = self._block[close_match.end() :]
         if not self._rejected:
             self._read_block(parts, lambda: self._finish_block(parts, close_start))
+        self._block_close_indices.append(len(parts))
         self._in_block = False
         self._after_block = True
         self._reset_block()
@@ -826,6 +862,7 @@ class ExpressResponseStream(ResponseStream[PartT], Generic[PartT]):
             trailing_fragment,
             self._compiler.helpers,
             self._progressive_keys,
+            non_progressive_components=self._non_progressive_components,
         )
         if healed is None:
             return []

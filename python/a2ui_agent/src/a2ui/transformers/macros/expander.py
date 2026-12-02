@@ -25,7 +25,11 @@ from dataclasses import dataclass
 import logging
 from typing import Any, Literal
 
-from a2ui.catalog_transformers import ComponentPruningTransformer
+from a2ui.catalog_transformers import (
+    BoundCatalogMessageTransformer,
+    CatalogMessageTransformer,
+    ComponentPruningTransformer,
+)
 from a2ui.constants import CATALOG_COMPONENTS_KEY
 from a2ui.core import (
     A2uiCatalogError,
@@ -208,7 +212,63 @@ class _PreparedMessageBody:
     ctx: _ExpansionContext
 
 
-class MacroExpander:
+class _BoundMacroExpander(BoundCatalogMessageTransformer):
+    """Per-session immutable macro expander returned by ``MacroExpander.bind``."""
+
+    def __init__(
+        self,
+        expander: MacroExpander,
+        *,
+        transport_catalogs: Sequence[CatalogApi],
+        inference_catalogs: Sequence[CatalogApi],
+    ) -> None:
+        self._expander = expander
+        self._transport_catalogs = tuple(transport_catalogs)
+        self._inference_catalogs = tuple(inference_catalogs)
+
+    @property
+    def transport_catalogs(self) -> list[CatalogApi]:
+        return list(self._transport_catalogs)
+
+    @property
+    def inference_catalogs(self) -> list[CatalogApi]:
+        return list(self._inference_catalogs)
+
+    @property
+    def has_message_transforms(self) -> bool:
+        return bool(self._expander.macros)
+
+    @property
+    def streaming_held_components(self) -> frozenset[str]:
+        return frozenset(self._expander.macro_names)
+
+    def transform_to_transport(
+        self,
+        messages: Sequence[AgentToRendererMessage],
+        *,
+        surface_catalogs: Mapping[str, str | None] | None = None,
+    ) -> list[AgentToRendererMessage]:
+        return self._expander.transform_to_transport(
+            messages, surface_catalogs=surface_catalogs
+        )
+
+    async def atransform_to_transport(
+        self,
+        messages: Sequence[AgentToRendererMessage],
+        *,
+        surface_catalogs: Mapping[str, str | None] | None = None,
+    ) -> list[AgentToRendererMessage]:
+        return await self._expander.atransform_to_transport(
+            messages, surface_catalogs=surface_catalogs
+        )
+
+    def transform_to_inference(
+        self, messages: Sequence[AgentToRendererMessage]
+    ) -> list[AgentToRendererMessage]:
+        return self._expander.transform_to_inference(messages)
+
+
+class MacroExpander(CatalogMessageTransformer):
     """Expands composite macro components into standard A2UI primitive component subtrees.
 
     Acts as a catalog and message transformer:
@@ -434,22 +494,69 @@ class MacroExpander:
                 self.processor.default_version_family = cat_family
         self._register_base_components(catalog)
 
-    def transform_catalogs(
+    def transform(self, catalog: CatalogApi) -> CatalogApi:
+        """Transforms a single base catalog by augmenting it with macro schemas."""
+        return self.transform_to_inference_catalog(catalog)
+
+    def _clone_for_bind(self) -> MacroExpander:
+        """Creates an isolated per-session copy sharing immutable macro definitions."""
+        clone = object.__new__(MacroExpander)
+        clone.on_error = self.on_error
+        clone.macros = list(self.macros)
+        clone._target_family = self._target_family
+        clone._explicit_protocol_version = self._explicit_protocol_version
+        clone.processor = _MacroProcessor(
+            {m.name: m for m in self.macros},
+            default_version_family=self._target_family,
+        )
+        clone.passthrough_components = (
+            set(self.passthrough_components)
+            if self.passthrough_components is not None
+            else None
+        )
+        clone.catalog_id = self.catalog_id
+        clone._catalog_base_components = {
+            cid: set(names) for cid, names in self._catalog_base_components.items()
+        }
+        clone._catalog_base_functions = {
+            cid: set(names) for cid, names in self._catalog_base_functions.items()
+        }
+        clone._catalog_helpers = dict(self._catalog_helpers)
+        clone._registered_base_catalog_ids = list(self._registered_base_catalog_ids)
+        clone._surface_catalogs = OrderedDict()
+        return clone
+
+    def bind(
+        self,
+        transport_catalogs: Sequence[CatalogApi],
+        *,
+        current_catalogs: Sequence[CatalogApi] | None = None,
+    ) -> BoundCatalogMessageTransformer:
+        """Binds this expander to a session's negotiated ``transport_catalogs`` without mutating ``self``."""
+        bound = self._clone_for_bind()
+        for catalog in transport_catalogs:
+            bound.register_catalog(catalog)
+        target_catalogs = (
+            current_catalogs if current_catalogs is not None else transport_catalogs
+        )
+        inference = bound._build_inference_catalogs(
+            target_catalogs, register_base=False
+        )
+        return _BoundMacroExpander(
+            bound,
+            transport_catalogs=transport_catalogs,
+            inference_catalogs=inference,
+        )
+
+    def _build_inference_catalogs(
         self,
         catalogs: Sequence[CatalogApi],
+        *,
+        register_base: bool,
     ) -> list[CatalogApi]:
-        """Transforms transport catalogs into inference catalogs for prompt generation and parsing.
-
-        Registers ``catalogs`` as base catalogs on this expander so subsequent
-        ``transform_to_transport`` calls resolve mixed-catalog primitives and
-        surface defaults automatically:
-        - In v0.9, augments the sole catalog in place via ``transform_to_inference_catalog``.
-        - In v1.0, optionally prunes base catalog components via ``passthrough_components``
-          and appends ``to_catalog()`` as a sidecar catalog (or augments in place when
-          ``self.catalog_id`` matches one of ``catalogs``).
-        """
-        for catalog in catalogs:
-            self.register_catalog(catalog)
+        if register_base:
+            for catalog in catalogs:
+                self.register_catalog(catalog)
 
         if not catalogs:
             return [self.to_catalog()] if self.macros else []
@@ -466,7 +573,11 @@ class MacroExpander:
             )
             for c in catalogs:
                 if has_matching_catalog_id and c.catalog_id == self.catalog_id:
-                    out.append(self.transform_to_inference_catalog(c))
+                    out.append(
+                        self.transform_to_inference_catalog(
+                            c, _register_base=register_base
+                        )
+                    )
                 elif pruner is not None:
                     out.append(pruner.transform(c))
                 else:
@@ -479,9 +590,31 @@ class MacroExpander:
             raise A2uiCatalogError(
                 "A2UI v0.9 supports only a single catalog per surface."
             )
-        return [self.transform_to_inference_catalog(catalogs[0])]
+        return [
+            self.transform_to_inference_catalog(
+                catalogs[0], _register_base=register_base
+            )
+        ]
 
-    def transform_to_inference_catalog(self, base_catalog: CatalogApi) -> CatalogApi:
+    def transform_catalogs(
+        self,
+        catalogs: Sequence[CatalogApi],
+    ) -> list[CatalogApi]:
+        """Transforms transport catalogs into inference catalogs for prompt generation and parsing.
+
+        Registers ``catalogs`` as base catalogs on this expander so subsequent
+        ``transform_to_transport`` calls resolve mixed-catalog primitives and
+        surface defaults automatically:
+        - In v0.9, augments the sole catalog in place via ``transform_to_inference_catalog``.
+        - In v1.0, optionally prunes base catalog components via ``passthrough_components``
+          and appends ``to_catalog()`` as a sidecar catalog (or augments in place when
+          ``self.catalog_id`` matches one of ``catalogs``).
+        """
+        return self._build_inference_catalogs(catalogs, register_base=True)
+
+    def transform_to_inference_catalog(
+        self, base_catalog: CatalogApi, *, _register_base: bool = True
+    ) -> CatalogApi:
         """Derives an authoring/inference catalog by augmenting the base catalog with macro schemas.
 
         Also records ``base_catalog``'s primitive component names so subsequent
@@ -583,7 +716,8 @@ class MacroExpander:
             else:
                 defs_map["anyComponent"] = {"not": {}}
 
-        self._register_base_components(base_catalog)
+        if _register_base:
+            self._register_base_components(base_catalog)
 
         schema_copy[CATALOG_COMPONENTS_KEY] = comps_map
         return Catalog.from_json(

@@ -12,13 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Rules that an agent applies to a catalog before prompting or validating with it."""
+"""Rules that an agent applies to catalogs and messages between inference and transport."""
 
-from .base import CatalogTransformer
+from .base import (
+    BoundCatalogMessageTransformer,
+    CatalogMessageTransformer,
+    CatalogTransformer,
+    MessageTransformer,
+)
+from .pipeline import TransformerPipeline
 from .pruning import ComponentPruningTransformer, FunctionPruningTransformer
 
 __all__ = [
+    "BoundCatalogMessageTransformer",
+    "CatalogMessageTransformer",
     "CatalogTransformer",
     "ComponentPruningTransformer",
     "FunctionPruningTransformer",
+    "MessageTransformer",
+    "TransformerPipeline",
 ]
