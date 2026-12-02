@@ -32,6 +32,7 @@ TEST_FILES = [
 
 _REFLECTIVE_ATTR_FUNCS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
 _ALLOWED_PUBLIC_FACADES = frozenset({
+    "a2ui.agent",
     "a2ui.builder.v0_9",
     "a2ui.builder.v0_9_1",
     "a2ui.builder.v1_0",
@@ -41,6 +42,8 @@ _ALLOWED_PUBLIC_FACADES = frozenset({
     "a2ui.inference_formats.direct_json",
     "a2ui.inference_formats.express",
     "a2ui.parser",
+    "a2ui.processor",
+    "a2ui.transformers",
     "a2ui.transformers.macros",
     "a2ui.utils",
 })
