@@ -34,6 +34,16 @@
   catalog builders, remove erroneous `FunctionCall` from `Icon.name`, and add
   complete `__all__` exports to `a2ui.builder.v0_9.models` and generated
   catalogs.
+- Add return-typed `FunctionCall` subclasses (`StringFunctionCall`,
+  `NumberFunctionCall`, `BooleanFunctionCall`, `ValidationResultFunctionCall`,
+  `ArrayFunctionCall`, `ObjectFunctionCall`, `VoidFunctionCall`,
+  `AnyFunctionCall`) to `a2ui.builder.v0_9` and `a2ui.builder.v1_0` and update
+  generated catalog function classes so static type checkers and Pydantic
+  runtime validation reject incompatible return types (e.g.
+  `Text(text=OpenUrl(...))`, `Slider(value=FormatString(...))`,
+  `CheckRule(condition=OpenUrl(...))`) while keeping untyped `FunctionCall(...)`
+  and `AnyFunctionCall` universally assignable
+  ([#3607](https://github.com/a2ui-project/a2ui/issues/3607)).
 - `resolve_catalogs` reads the capabilities of v0.9 and v0.9.1 catalogs from
   the `v0.9.1` entry, falling back to `v0.9` when `v0.9.1` is absent or
   activates no catalog. When a renderer sends both entries, both are validated,

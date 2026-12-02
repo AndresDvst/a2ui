@@ -734,3 +734,109 @@ def test_v10_basic_catalog_constraints_registry_and_strict_dynamic_types():
         v1_0_basic.Icon(
             name=v1_0_basic.FormatString(value="check")  # type: ignore[arg-type]
         )
+
+
+def test_v10_return_typed_function_calls_runtime_and_mypy():
+    """Verifies return-typed FunctionCall enforcement at runtime and under mypy for v1.0."""
+    from a2ui.builder.v1_0 import (
+        And,
+        AnyFunctionCall,
+        ArrayFunctionCall,
+        BooleanFunctionCall,
+        CheckBox,
+        ChoicePicker,
+        ChoicePickerOption,
+        FormatDate,
+        FormatString,
+        NumberFunctionCall,
+        OpenUrl,
+        Required,
+        Slider,
+        StringFunctionCall,
+        ValidationResultFunctionCall,
+        VoidFunctionCall,
+    )
+
+    assert issubclass(FormatString, StringFunctionCall)
+    assert issubclass(FormatString, FunctionCall)
+    assert issubclass(OpenUrl, VoidFunctionCall)
+    assert issubclass(OpenUrl, FunctionCall)
+    assert issubclass(Required, ValidationResultFunctionCall)
+    assert issubclass(Required, BooleanFunctionCall)
+    assert issubclass(And, BooleanFunctionCall)
+
+    # Valid placements
+    assert Text(text=FormatString(value="Hi")).text == FormatString(value="Hi")
+    assert Text(text=FunctionCall(call="customStr")).text is not None
+    assert Text(text=AnyFunctionCall(call="dyn")).text is not None
+    assert Action(function_call=OpenUrl(url="https://example.com")) is not None
+    assert CheckRule(condition=Required(value="x")) is not None
+    assert CheckRule(condition=And(values=[Required(value="x")])) is not None
+    assert Slider(max=10, value=NumberFunctionCall(call="score")) is not None
+    assert (
+        ChoicePicker(
+            options=[ChoicePickerOption(label="A", value="a")],
+            value=ArrayFunctionCall(call="selected"),
+        )
+        is not None
+    )
+
+    # Invalid placements rejected at runtime
+    with pytest.raises(ValidationError):
+        Text(text=OpenUrl(url="https://example.com"))  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        Slider(max=10, value=FormatString(value="5"))  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        Slider(max=10, value=And(values=[True]))  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        CheckBox(label="ok", value=FormatString(value="true"))  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        ChoicePicker(
+            options=[ChoicePickerOption(label="A", value="a")],
+            value=FormatString(value="a"),  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValidationError):
+        CheckRule(condition=OpenUrl(url="https://example.com"))  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        CheckRule(condition=FormatString(value="bad"))  # type: ignore[arg-type]
+
+    try:
+        import mypy.api
+    except ImportError:
+        pytest.skip("mypy is not installed in the environment")
+
+    preamble = (
+        "from a2ui.builder.v1_0 import (\n"
+        "    Action, And, AnyFunctionCall, CheckBox, CheckRule, ChoicePicker,\n"
+        "    ChoicePickerOption, FormatDate, FormatString, FunctionCall,\n"
+        "    OpenUrl, Required, Slider, Text,\n"
+        ")\n"
+    )
+    valid_snippet = (
+        'Text(text=FormatString(value="Hi"))\n'
+        'Text(text=FunctionCall(call="custom"))\n'
+        'Text(text=AnyFunctionCall(call="dyn"))\n'
+        'Action(function_call=OpenUrl(url="https://example.com"))\n'
+        'CheckRule(condition=Required(value="x"))\n'
+        'CheckRule(condition=And(values=[Required(value="x")]))\n'
+        'FormatDate(value=FormatString(value="2026-01-01"), format="yyyy")\n'
+    )
+    ok_report, _, ok_status = mypy.api.run(["-c", preamble + valid_snippet])
+    assert ok_status == 0, ok_report
+
+    invalid_cases = [
+        'Text(text=OpenUrl(url="https://example.com"))',
+        'Slider(max=10, value=FormatString(value="5"))',
+        "Slider(max=10, value=And(values=[True]))",
+        'CheckBox(label="ok", value=FormatString(value="true"))',
+        (
+            'ChoicePicker(options=[ChoicePickerOption(label="A", value="a")],'
+            ' value=FormatString(value="a"))'
+        ),
+        'CheckRule(condition=OpenUrl(url="https://example.com"))',
+        'CheckRule(condition=FormatString(value="hi"))',
+        'FormatDate(value=OpenUrl(url="https://example.com"), format="yyyy")',
+    ]
+    for code in invalid_cases:
+        report, _, status = mypy.api.run(["-c", preamble + code])
+        assert status != 0, f"Expected mypy rejection for: {code}"

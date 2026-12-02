@@ -232,7 +232,10 @@ void main() {
           ),
         );
         expect(generated, contains('alias="validationRegexp"'));
-        expect(generated, contains('class OpenUrl(FunctionCall):'));
+        expect(generated, contains('class OpenUrl(VoidFunctionCall):'));
+        expect(generated, contains('class FormatString(StringFunctionCall):'));
+        expect(generated, contains('class Required(BooleanFunctionCall):'));
+        expect(generated, contains('class And(BooleanFunctionCall):'));
         expect(generated, isNot(contains('def to_dict(')));
         expect(generated, isNot(contains('_serialize_prop')));
         expect(generated, isNot(contains('call_id')));
@@ -301,6 +304,13 @@ void main() {
       );
       expect(generated, contains('class Video(ComponentBuilderNode):'));
       expect(generated, contains('alias="posterUrl"'));
+      expect(generated, contains('class OpenUrl(VoidFunctionCall):'));
+      expect(generated, contains('class FormatString(StringFunctionCall):'));
+      expect(
+        generated,
+        contains('class Required(ValidationResultFunctionCall):'),
+      );
+      expect(generated, contains('class And(BooleanFunctionCall):'));
 
       final String checkedInPath = p.join(
         repoRoot,

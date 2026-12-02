@@ -37,6 +37,9 @@ from a2ui.builder.v0_9 import (
     AccessibilityAttributes,
     Action,
     ActionEvent,
+    AnyFunctionCall,
+    ArrayFunctionCall,
+    BooleanFunctionCall,
     BuilderBaseModel,
     CheckRule,
     Child,
@@ -53,8 +56,13 @@ from a2ui.builder.v0_9 import (
     DynamicValue,
     FunctionCall,
     IdAllocator,
+    NumberFunctionCall,
     OPEN_ENUM,
     OPEN_ENUM_CONTEXT,
+    ObjectFunctionCall,
+    StringFunctionCall,
+    ValidationResultFunctionCall,
+    VoidFunctionCall,
     flatten_component_tree,
 )
 
@@ -350,14 +358,14 @@ class DateTimeInput(ComponentBuilderNode):
 # =============================================================================
 
 
-class Required(FunctionCall):
+class Required(BooleanFunctionCall):
     r"""Checks that the value is not null, undefined, or empty."""
 
     def __init__(self, *, value: Any, **kwargs: Any):
         super().__init__(call="required", args={"value": value}, **kwargs)
 
 
-class Regex(FunctionCall):
+class Regex(BooleanFunctionCall):
     r"""Checks that the value matches a regular expression string."""
 
     def __init__(self, *, value: DynamicString, pattern: str, **kwargs: Any):
@@ -368,7 +376,7 @@ class Regex(FunctionCall):
         )
 
 
-class Length(FunctionCall):
+class Length(BooleanFunctionCall):
     r"""Checks string length constraints."""
 
     def __init__(
@@ -387,7 +395,7 @@ class Length(FunctionCall):
         super().__init__(call="length", args=args, **kwargs)
 
 
-class Numeric(FunctionCall):
+class Numeric(BooleanFunctionCall):
     r"""Checks numeric range constraints."""
 
     def __init__(
@@ -406,21 +414,21 @@ class Numeric(FunctionCall):
         super().__init__(call="numeric", args=args, **kwargs)
 
 
-class Email(FunctionCall):
+class Email(BooleanFunctionCall):
     r"""Checks that the value is a valid email address."""
 
     def __init__(self, *, value: DynamicString, **kwargs: Any):
         super().__init__(call="email", args={"value": value}, **kwargs)
 
 
-class FormatString(FunctionCall):
+class FormatString(StringFunctionCall):
     """Performs string interpolation of data model values and other functions in the catalog functions list and returns the resulting string. The value string can contain interpolated expressions in the `${expression}` format. Supported expression types include: JSON Pointer paths to the data model (e.g., `${/absolute/path}` or `${relative/path}`), and client-side function calls (e.g., `${now()}`). Function arguments must be named (e.g., `${formatDate(value:${/currentDate}, format:'MM-dd')}`). To include a literal `${` sequence, escape it as `\\${`."""
 
     def __init__(self, *, value: DynamicString, **kwargs: Any):
         super().__init__(call="formatString", args={"value": value}, **kwargs)
 
 
-class FormatNumber(FunctionCall):
+class FormatNumber(StringFunctionCall):
     r"""Formats a number with the specified grouping and decimal precision."""
 
     def __init__(
@@ -439,7 +447,7 @@ class FormatNumber(FunctionCall):
         super().__init__(call="formatNumber", args=args, **kwargs)
 
 
-class FormatCurrency(FunctionCall):
+class FormatCurrency(StringFunctionCall):
     r"""Formats a number as a currency string."""
 
     def __init__(
@@ -459,7 +467,7 @@ class FormatCurrency(FunctionCall):
         super().__init__(call="formatCurrency", args=args, **kwargs)
 
 
-class FormatDate(FunctionCall):
+class FormatDate(StringFunctionCall):
     r"""Formats a timestamp into a string using a pattern."""
 
     def __init__(self, *, value: DynamicValue, format: DynamicString, **kwargs: Any):
@@ -470,7 +478,7 @@ class FormatDate(FunctionCall):
         )
 
 
-class Pluralize(FunctionCall):
+class Pluralize(StringFunctionCall):
     r"""Returns a localized string based on the Common Locale Data Repository (CLDR) plural category of the count (zero, one, two, few, many, other). Requires an 'other' fallback. For English, just use 'one' and 'other'."""
 
     def __init__(
@@ -499,28 +507,28 @@ class Pluralize(FunctionCall):
         super().__init__(call="pluralize", args=args, **kwargs)
 
 
-class OpenUrl(FunctionCall):
+class OpenUrl(VoidFunctionCall):
     r"""Opens the specified URL in a browser or handler. This function has no return value."""
 
     def __init__(self, *, url: str, **kwargs: Any):
         super().__init__(call="openUrl", args={"url": url}, **kwargs)
 
 
-class And(FunctionCall):
+class And(BooleanFunctionCall):
     r"""Performs a logical AND operation on a list of boolean values."""
 
     def __init__(self, *, values: Sequence[DynamicBoolean], **kwargs: Any):
         super().__init__(call="and", args={"values": values}, **kwargs)
 
 
-class Or(FunctionCall):
+class Or(BooleanFunctionCall):
     r"""Performs a logical OR operation on a list of boolean values."""
 
     def __init__(self, *, values: Sequence[DynamicBoolean], **kwargs: Any):
         super().__init__(call="or", args={"values": values}, **kwargs)
 
 
-class Not(FunctionCall):
+class Not(BooleanFunctionCall):
     r"""Performs a logical NOT operation on a boolean value."""
 
     def __init__(self, *, value: DynamicBoolean, **kwargs: Any):
@@ -611,6 +619,9 @@ __all__ = [
     "AccessibilityAttributes",
     "Action",
     "ActionEvent",
+    "AnyFunctionCall",
+    "ArrayFunctionCall",
+    "BooleanFunctionCall",
     "BuilderBaseModel",
     "CheckRule",
     "Child",
@@ -627,7 +638,12 @@ __all__ = [
     "DynamicValue",
     "FunctionCall",
     "IdAllocator",
+    "NumberFunctionCall",
     "OPEN_ENUM",
     "OPEN_ENUM_CONTEXT",
+    "ObjectFunctionCall",
+    "StringFunctionCall",
+    "ValidationResultFunctionCall",
+    "VoidFunctionCall",
     "flatten_component_tree",
 ]

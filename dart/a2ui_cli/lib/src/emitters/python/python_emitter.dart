@@ -58,6 +58,9 @@ List<String> _runtimeImportsFor(bool isV1) => <String>[
   'AccessibilityAttributes',
   'Action',
   'ActionEvent',
+  'AnyFunctionCall',
+  'ArrayFunctionCall',
+  'BooleanFunctionCall',
   'BuilderBaseModel',
   'CheckRule',
   'Child',
@@ -75,8 +78,13 @@ List<String> _runtimeImportsFor(bool isV1) => <String>[
   if (isV1) 'Extensions',
   'FunctionCall',
   'IdAllocator',
+  'NumberFunctionCall',
   'OPEN_ENUM',
   'OPEN_ENUM_CONTEXT',
+  'ObjectFunctionCall',
+  'StringFunctionCall',
+  'ValidationResultFunctionCall',
+  'VoidFunctionCall',
   'flatten_component_tree',
   if (isV1) 'set_surface_extensions',
 ];
@@ -616,8 +624,19 @@ class PythonEmitter {
       );
     }
 
+    final String baseClass = switch (fn.returnKind) {
+      FunctionReturnKind.string => 'StringFunctionCall',
+      FunctionReturnKind.number => 'NumberFunctionCall',
+      FunctionReturnKind.boolean => 'BooleanFunctionCall',
+      FunctionReturnKind.array => 'ArrayFunctionCall',
+      FunctionReturnKind.object => 'ObjectFunctionCall',
+      FunctionReturnKind.validationResult => 'ValidationResultFunctionCall',
+      FunctionReturnKind.void_ => 'VoidFunctionCall',
+      FunctionReturnKind.any => 'FunctionCall',
+    };
+
     final classLines = <String>[
-      'class $className(FunctionCall):',
+      'class $className($baseClass):',
       '    $doc',
       '',
       _wrapCall(

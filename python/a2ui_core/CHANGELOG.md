@@ -18,6 +18,10 @@
 - Emit `ComponentNode.on_updated` when check-only validation attributes (`is_valid`, `validation_errors`, or `validation_results`) change in `NodeResolver`, including asynchronous `callAgentFunction` check settlement ([#4307](https://github.com/a2ui-project/a2ui/issues/4307), [#4308](https://github.com/a2ui-project/a2ui/pull/4308)).
 - Avoid repeated `Catalog.validation_schema` deep copies during internal payload validation and component reference resolution ([#4314](https://github.com/a2ui-project/a2ui/issues/4314), [#4326](https://github.com/a2ui-project/a2ui/pull/4326)).
 - (v1_0) Treat bare `accessibility` properties without an inlined `id` and required bare `checks` properties as custom component properties rather than standard `ComponentCommon`/`Checkable` mixins in `get_custom_envelope_properties` and `is_component_checkable`.
+- Honor optional `_declared_return_type` class metadata in v0.9 `ReturnType`
+  validators so return-typed builder `FunctionCall` subclasses are validated
+  when passed to core v0.9 `CheckRule` and `AccessibilityAttributes`
+  ([#3607](https://github.com/a2ui-project/a2ui/issues/3607)).
 
 ## 0.7.1 (2026-11-23)
 

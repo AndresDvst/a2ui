@@ -14,6 +14,17 @@
 
 enum PrimitiveKind { string, integer, float, boolean, any }
 
+enum FunctionReturnKind {
+  string,
+  number,
+  boolean,
+  array,
+  object,
+  validationResult,
+  void_,
+  any,
+}
+
 sealed class TypeDescriptor {
   const TypeDescriptor();
 }
@@ -141,6 +152,7 @@ class AnalysedFunctionApi {
   final Map<String, PropertyDescriptor> parameters;
   final List<String> requiredParameters;
   final TypeDescriptor? returnType;
+  final FunctionReturnKind returnKind;
 
   const AnalysedFunctionApi({
     required this.name,
@@ -148,6 +160,7 @@ class AnalysedFunctionApi {
     required this.parameters,
     required this.requiredParameters,
     this.returnType,
+    this.returnKind = FunctionReturnKind.any,
   });
 }
 

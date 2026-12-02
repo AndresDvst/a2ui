@@ -163,6 +163,7 @@ class CatalogAnalyzer {
       parameters: parameters,
       requiredParameters: requiredParams,
       returnType: _returnTypeToTypeDescriptor(fn.returnType),
+      returnKind: _returnTypeToKind(fn.returnType),
     );
   }
 
@@ -793,6 +794,19 @@ class CatalogAnalyzer {
       if (!_sameType(a[key]!.type, other.type)) return false;
     }
     return true;
+  }
+
+  FunctionReturnKind _returnTypeToKind(A2uiReturnType ret) {
+    return switch (ret) {
+      A2uiReturnType.string => FunctionReturnKind.string,
+      A2uiReturnType.number => FunctionReturnKind.number,
+      A2uiReturnType.boolean => FunctionReturnKind.boolean,
+      A2uiReturnType.array => FunctionReturnKind.array,
+      A2uiReturnType.object => FunctionReturnKind.object,
+      A2uiReturnType.validationResult => FunctionReturnKind.validationResult,
+      A2uiReturnType.void_ => FunctionReturnKind.void_,
+      A2uiReturnType.any => FunctionReturnKind.any,
+    };
   }
 
   TypeDescriptor _returnTypeToTypeDescriptor(A2uiReturnType ret) {

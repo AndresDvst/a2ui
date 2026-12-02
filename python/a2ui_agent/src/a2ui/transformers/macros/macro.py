@@ -39,6 +39,7 @@ from pydantic.fields import FieldInfo
 
 from a2ui.builder import v0_9 as builder_v0_9
 from a2ui.builder import v1_0 as builder_v1_0
+from a2ui.core.schema.v1_0 import CheckRule as _CoreCheckRuleV10
 from a2ui.builder.core import (
     ComponentBuilderNode,
     ComponentRef,
@@ -74,6 +75,7 @@ _ACTION_TYPES: tuple[type, ...] = (
 _CHECK_RULE_TYPES: tuple[type, ...] = (
     builder_v0_9.CheckRule,
     builder_v1_0.CheckRule,
+    _CoreCheckRuleV10,
 )
 _ACCESSIBILITY_TYPES: tuple[type, ...] = (
     builder_v0_9.AccessibilityAttributes,
@@ -109,6 +111,7 @@ _V1_0_MODEL_TYPES: tuple[type, ...] = (
     builder_v1_0.Action,
     builder_v1_0.ActionEvent,
     builder_v1_0.CheckRule,
+    _CoreCheckRuleV10,
     builder_v1_0.DataBinding,
     builder_v1_0.DynamicChildList,
     builder_v1_0.FunctionCall,

@@ -460,6 +460,16 @@ class ReturnType:
         }
 
     def _validate(self, call: Any) -> Any:
+        declared = getattr(type(call), "_declared_return_type", None)
+        if declared is not None and declared != "any":
+            compatible = declared == self.expected or (
+                self.expected == "boolean" and declared == "validationResult"
+            )
+            if not compatible:
+                raise ValueError(
+                    "FunctionCall in Dynamic type must have returnType"
+                    f" '{self.expected}', got '{declared}'"
+                )
         if "return_type" in call.model_fields_set:
             if call.return_type != self.expected:
                 raise ValueError(

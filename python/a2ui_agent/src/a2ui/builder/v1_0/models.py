@@ -24,11 +24,21 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import copy
-from typing import Any, ClassVar, Self, TypeAlias
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    ClassVar,
+    Generic,
+    Self,
+    TypeAlias,
+    TypeVar,
+)
 
 from pydantic import (
     AliasChoices,
     AliasPath,
+    ConfigDict,
     Field,
     PydanticUndefinedAnnotation,
     StrictBool,
@@ -42,17 +52,28 @@ from pydantic import (
 from a2ui.core.schema.v1_0 import (
     AccessibilityAttributes as AccessibilityAttributes,
     ActionEvent as ActionEvent,
-    CheckRule as CheckRule,
+    CheckRule as _CoreCheckRule,
     ComponentCommonMetadata,
     CreateSurfaceMetadata,
     DataBinding as DataBinding,
     Extensions as Extensions,
-    FunctionCall as FunctionCall,
+    FunctionCall as _CoreFunctionCall,
     LiteralObject,
 )
 from ..core.base_model import BuilderBaseModel
 from ..core.base_node import ComponentBuilderNode as CoreComponentBuilderNode
 from ..core.child import Child
+from ..core.function_call import (
+    ArrayReturn,
+    BooleanReturn,
+    NumberReturn,
+    ObjectReturn,
+    StringReturn,
+    ValidationResultReturn,
+    ValueReturn,
+    VoidReturn,
+    validate_function_return_type,
+)
 
 _UNSET_CATALOG_ID: Any = object()
 
@@ -278,11 +299,159 @@ def set_surface_extensions(
     return result
 
 
+_ReturnT = TypeVar("_ReturnT", covariant=True)
+
+if TYPE_CHECKING:
+
+    class FunctionCall(_CoreFunctionCall, Generic[_ReturnT]):
+        """Protocol FunctionCall parameterized by its static return type."""
+
+        model_config = ConfigDict(populate_by_name=True)
+        _declared_return_type: ClassVar[str | None] = None
+        call: str
+        args: dict[str, Any] | None = None
+        catalog_id: str | None = None
+
+    class StringFunctionCall(FunctionCall[StringReturn]):
+        """A catalog FunctionCall returning a string value."""
+
+        _declared_return_type: ClassVar[str | None] = "string"
+
+    class NumberFunctionCall(FunctionCall[NumberReturn]):
+        """A catalog FunctionCall returning a numeric value."""
+
+        _declared_return_type: ClassVar[str | None] = "number"
+
+    class BooleanFunctionCall(FunctionCall[BooleanReturn]):
+        """A catalog FunctionCall returning a boolean value."""
+
+        _declared_return_type: ClassVar[str | None] = "boolean"
+
+    class ValidationResultFunctionCall(FunctionCall[ValidationResultReturn]):
+        """A catalog FunctionCall returning a validation result."""
+
+        _declared_return_type: ClassVar[str | None] = "validationResult"
+
+    class ArrayFunctionCall(FunctionCall[ArrayReturn]):
+        """A catalog FunctionCall returning an array value."""
+
+        _declared_return_type: ClassVar[str | None] = "array"
+
+    class ObjectFunctionCall(FunctionCall[ObjectReturn]):
+        """A catalog FunctionCall returning an object value."""
+
+        _declared_return_type: ClassVar[str | None] = "object"
+
+    class VoidFunctionCall(FunctionCall[VoidReturn]):
+        """A catalog FunctionCall with no return value (side-effect actions only)."""
+
+        _declared_return_type: ClassVar[str | None] = "void"
+
+    class AnyFunctionCall(FunctionCall[Any]):
+        """A catalog FunctionCall returning an arbitrary dynamic value."""
+
+        _declared_return_type: ClassVar[str | None] = "any"
+
+    _StringFn: TypeAlias = FunctionCall[StringReturn]
+    _NumberFn: TypeAlias = FunctionCall[NumberReturn]
+    _BooleanFn: TypeAlias = FunctionCall[BooleanReturn]
+    _StringListFn: TypeAlias = FunctionCall[ArrayReturn]
+    _ValueFn: TypeAlias = FunctionCall[ValueReturn]
+    _AnyFn: TypeAlias = FunctionCall[Any]
+
+else:
+    FunctionCall = _CoreFunctionCall
+
+    class StringFunctionCall(_CoreFunctionCall):
+        """A catalog FunctionCall returning a string value."""
+
+        _declared_return_type: ClassVar[str | None] = "string"
+
+    class NumberFunctionCall(_CoreFunctionCall):
+        """A catalog FunctionCall returning a numeric value."""
+
+        _declared_return_type: ClassVar[str | None] = "number"
+
+    class BooleanFunctionCall(_CoreFunctionCall):
+        """A catalog FunctionCall returning a boolean value."""
+
+        _declared_return_type: ClassVar[str | None] = "boolean"
+
+    class ValidationResultFunctionCall(BooleanFunctionCall):
+        """A catalog FunctionCall returning a validation result."""
+
+        _declared_return_type: ClassVar[str | None] = "validationResult"
+
+    class ArrayFunctionCall(_CoreFunctionCall):
+        """A catalog FunctionCall returning an array value."""
+
+        _declared_return_type: ClassVar[str | None] = "array"
+
+    class ObjectFunctionCall(_CoreFunctionCall):
+        """A catalog FunctionCall returning an object value."""
+
+        _declared_return_type: ClassVar[str | None] = "object"
+
+    class VoidFunctionCall(_CoreFunctionCall):
+        """A catalog FunctionCall with no return value (side-effect actions only)."""
+
+        _declared_return_type: ClassVar[str | None] = "void"
+
+    class AnyFunctionCall(_CoreFunctionCall):
+        """A catalog FunctionCall returning an arbitrary dynamic value."""
+
+        _declared_return_type: ClassVar[str | None] = "any"
+
+    _StringFn = Annotated[
+        FunctionCall, validate_function_return_type(frozenset({"string"}))
+    ]
+    _NumberFn = Annotated[
+        FunctionCall, validate_function_return_type(frozenset({"number"}))
+    ]
+    _BooleanFn = Annotated[
+        FunctionCall,
+        validate_function_return_type(frozenset({"boolean", "validationResult"})),
+    ]
+    _StringListFn = Annotated[
+        FunctionCall, validate_function_return_type(frozenset({"array"}))
+    ]
+    _ValueFn = Annotated[
+        FunctionCall,
+        validate_function_return_type(
+            frozenset({
+                "string",
+                "number",
+                "boolean",
+                "array",
+                "object",
+                "validationResult",
+            })
+        ),
+    ]
+    _AnyFn = FunctionCall
+
+
+class CheckRule(_CoreCheckRule):
+    """A single validation check rule applied to an input component.
+
+    Enforces that ``condition`` is a ``DataBinding`` or a boolean/validationResult
+    ``FunctionCall`` (or untyped/``any`` ``FunctionCall``).
+    """
+
+    condition: DataBinding | _BooleanFn = Field(
+        ...,
+        description=(
+            "Path or function call evaluating to a structured validation result"
+            " object or a boolean."
+        ),
+    )
+
+
 # Canonical Protocol Type Aliases
-DynamicString = StrictStr | DataBinding | FunctionCall
-DynamicNumber = StrictInt | StrictFloat | DataBinding | FunctionCall
-DynamicBoolean = StrictBool | DataBinding | FunctionCall
-DynamicStringList = Sequence[StrictStr] | DataBinding | FunctionCall
+DynamicString = StrictStr | DataBinding | _StringFn
+DynamicNumber = StrictInt | StrictFloat | DataBinding | _NumberFn
+DynamicBoolean = StrictBool | DataBinding | _BooleanFn
+DynamicStringList = Sequence[StrictStr] | DataBinding | _StringListFn
 DynamicValue = (
     StrictStr
     | StrictInt
@@ -291,7 +460,7 @@ DynamicValue = (
     | Sequence[Any]
     | LiteralObject
     | DataBinding
-    | FunctionCall
+    | _ValueFn
 )
 
 
@@ -299,7 +468,7 @@ class Action(BuilderBaseModel):
     """Dispatches either an agent ``event`` or a renderer/agent ``function_call`` (mutually exclusive)."""
 
     event: ActionEvent | None = None
-    function_call: FunctionCall | None = Field(
+    function_call: _AnyFn | None = Field(
         default=None,
         serialization_alias="functionCall",
         validation_alias=AliasChoices("function_call", "functionCall"),
@@ -337,6 +506,9 @@ __all__ = [
     "AccessibilityAttributes",
     "Action",
     "ActionEvent",
+    "AnyFunctionCall",
+    "ArrayFunctionCall",
+    "BooleanFunctionCall",
     "CheckRule",
     "ChildList",
     "ComponentBuilderNode",
@@ -349,5 +521,10 @@ __all__ = [
     "DynamicValue",
     "Extensions",
     "FunctionCall",
+    "NumberFunctionCall",
+    "ObjectFunctionCall",
+    "StringFunctionCall",
+    "ValidationResultFunctionCall",
+    "VoidFunctionCall",
     "set_surface_extensions",
 ]
