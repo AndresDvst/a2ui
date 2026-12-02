@@ -832,23 +832,20 @@ async def test_empty_tier_distribution_and_nan_gate_are_guarded() -> None:
     assert dec.reason == "tier_distribution_empty"
     assert dec.tier_confidence == 0.0
 
-    nan_gate = DecisionAnswer(
-        question_id="gate:needs_ui",
-        distribution=DecisionDistribution(
-            probabilities={"yes": float("nan"), "no": 0.0}
-        ),
-    )
-    nan_router = DecisionCascadeRouter(
-        MockDecisionModel(
-            scripted_answers={
-                "gate:needs_ui": nan_gate,
-                "route:tier": "full_catalog",
-            }
-        )
-    )
-    nan_dec = await nan_router.route("NaN gate", [_basic_v1()])
-    assert nan_dec.tier is CascadeTier.TEXT_ONLY
-    assert nan_dec.reason == "needs_ui_below_threshold"
+    async def _nan_gate_model(_batch: DecisionBatch) -> list[DecisionAnswer]:
+        return [
+            DecisionAnswer(
+                question_id="gate:needs_ui",
+                distribution=DecisionDistribution(
+                    probabilities={"yes": float("nan"), "no": 0.0}
+                ),
+            )
+        ]
+
+    nan_router = DecisionCascadeRouter(_nan_gate_model)
+    with pytest.raises(DecisionModelError) as exc_info:
+        await nan_router.route("NaN gate", [_basic_v1()])
+    assert exc_info.value.code == "DECISION_CONTRACT_ERROR"
 
 
 @pytest.mark.asyncio

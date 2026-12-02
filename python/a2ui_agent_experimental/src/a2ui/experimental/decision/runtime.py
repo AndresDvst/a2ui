@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+import inspect
 import json
 import math
 from pathlib import Path
@@ -273,6 +274,64 @@ def _validate_timeout(timeout_seconds: float | None) -> float | None:
     return float(timeout_seconds)
 
 
+def _validate_and_normalize_answer(
+    question: DecisionQuestion,
+    answer: DecisionAnswer,
+) -> DecisionAnswer:
+    """Validates a model's `DecisionAnswer` against `question` and normalizes it."""
+    dist = answer.distribution
+    if not isinstance(dist, DecisionDistribution):
+        raise DecisionModelError(
+            f"Question {question.id!r}: answer.distribution must be a"
+            f" DecisionDistribution, got {type(dist).__name__}.",
+            code="DECISION_CONTRACT_ERROR",
+        )
+    if dist.top_logit_margin is not None and (
+        isinstance(dist.top_logit_margin, bool)
+        or not isinstance(dist.top_logit_margin, (int, float))
+        or not math.isfinite(dist.top_logit_margin)
+    ):
+        raise DecisionModelError(
+            f"Question {question.id!r}: top_logit_margin must be a finite number"
+            f" or None, got {dist.top_logit_margin!r}.",
+            code="DECISION_CONTRACT_ERROR",
+        )
+    allowed = set(question.candidates())
+    total = 0.0
+    for label, prob in dist.probabilities.items():
+        if label not in allowed:
+            raise DecisionModelError(
+                f"Question {question.id!r}: unknown candidate {label!r};"
+                f" expected one of {list(question.candidates())}.",
+                code="DECISION_INVALID_OPTION",
+            )
+        if (
+            isinstance(prob, bool)
+            or not isinstance(prob, (int, float))
+            or not math.isfinite(prob)
+            or prob < 0.0
+        ):
+            raise DecisionModelError(
+                f"Question {question.id!r}: probability for {label!r} must be a"
+                f" finite non-negative number, got {prob!r}.",
+                code="DECISION_CONTRACT_ERROR",
+            )
+        total += float(prob)
+    if not math.isfinite(total) or total > 1.0 + 1e-6:
+        raise DecisionModelError(
+            f"Question {question.id!r}: probability sum {total:.6f} exceeds 1.0.",
+            code="DECISION_CONTRACT_ERROR",
+        )
+    try:
+        return _answer_from_distribution(question, dist)
+    except A2uiValidationError as exc:
+        raise DecisionModelError(
+            str(exc),
+            code="DECISION_CONTRACT_ERROR",
+            cause=exc,
+        ) from exc
+
+
 async def _invoke_decision_model(
     decision_model: DecisionModel,
     batch: DecisionBatch,
@@ -283,6 +342,28 @@ async def _invoke_decision_model(
     effective_timeout = _validate_timeout(timeout_seconds)
     try:
         coro = decision_model(batch)
+    except (DecisionModelError, asyncio.CancelledError):
+        raise
+    except A2uiValidationError as exc:
+        raise DecisionModelError(
+            f"Decision model returned invalid data: {exc}",
+            code="DECISION_CONTRACT_ERROR",
+            cause=exc,
+        ) from exc
+    except Exception as exc:
+        raise DecisionModelError(
+            f"Decision model invocation failed: {exc}",
+            code="DECISION_BACKEND_ERROR",
+            cause=exc,
+        ) from exc
+
+    if not inspect.isawaitable(coro):
+        raise DecisionModelError(
+            f"Decision model must return an awaitable, got {type(coro).__name__}.",
+            code="DECISION_CONTRACT_ERROR",
+        )
+
+    try:
         if effective_timeout is not None:
             raw_answers = await asyncio.wait_for(coro, timeout=effective_timeout)
         else:
@@ -294,10 +375,14 @@ async def _invoke_decision_model(
             else "Decision model timed out."
         )
         raise DecisionModelError(msg, code="DECISION_TIMEOUT", cause=exc) from exc
-    except DecisionModelError:
+    except (DecisionModelError, asyncio.CancelledError):
         raise
-    except asyncio.CancelledError:
-        raise
+    except A2uiValidationError as exc:
+        raise DecisionModelError(
+            f"Decision model returned invalid data: {exc}",
+            code="DECISION_CONTRACT_ERROR",
+            cause=exc,
+        ) from exc
     except Exception as exc:
         raise DecisionModelError(
             f"Decision model invocation failed: {exc}",
@@ -318,6 +403,12 @@ async def _invoke_decision_model(
         items = list(raw_answers)
     except (DecisionModelError, asyncio.CancelledError):
         raise
+    except A2uiValidationError as exc:
+        raise DecisionModelError(
+            f"Decision model returned invalid data: {exc}",
+            code="DECISION_CONTRACT_ERROR",
+            cause=exc,
+        ) from exc
     except Exception as exc:
         raise DecisionModelError(
             f"Decision model failed while iterating answers: {exc}",
@@ -325,7 +416,7 @@ async def _invoke_decision_model(
             cause=exc,
         ) from exc
 
-    expected_ids = {q.id for q in batch.questions}
+    questions_by_id = {q.id: q for q in batch.questions}
     by_id: dict[str, DecisionAnswer] = {}
     for item in items:
         if not isinstance(item, DecisionAnswer):
@@ -334,7 +425,14 @@ async def _invoke_decision_model(
                 f" {type(item).__name__}.",
                 code="DECISION_CONTRACT_ERROR",
             )
-        if item.question_id not in expected_ids:
+        if not isinstance(item.question_id, str):
+            raise DecisionModelError(
+                "Decision model returned non-string question_id:"
+                f" {type(item.question_id).__name__}.",
+                code="DECISION_CONTRACT_ERROR",
+            )
+        question = questions_by_id.get(item.question_id)
+        if question is None:
             raise DecisionModelError(
                 f"Decision model returned unexpected question_id {item.question_id!r}.",
                 code="DECISION_CONTRACT_ERROR",
@@ -344,9 +442,9 @@ async def _invoke_decision_model(
                 f"Decision model returned duplicate answer for {item.question_id!r}.",
                 code="DECISION_CONTRACT_ERROR",
             )
-        by_id[item.question_id] = item
+        by_id[item.question_id] = _validate_and_normalize_answer(question, item)
 
-    missing = expected_ids - set(by_id)
+    missing = set(questions_by_id) - set(by_id)
     if missing:
         raise DecisionModelError(
             f"Decision model omitted answers for questions: {sorted(missing)}.",

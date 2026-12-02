@@ -143,6 +143,23 @@ def split_pointer(path: str) -> tuple[str, str]:
     return parent, _unescape_pointer_segment(last)
 
 
+def _is_json_value(value: Any) -> bool:
+    """Returns whether `value` is a JSON-compatible scalar, mapping, or sequence."""
+    return (
+        value is None
+        or isinstance(value, (bool, int, float, str, Mapping))
+        or (isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)))
+    )
+
+
+def _normalize_pointer_path(path: str) -> str:
+    """Normalizes a JSON Pointer path by stripping trailing slashes while keeping '/' as root."""
+    text = str(path)
+    if text.startswith("/"):
+        return text.rstrip("/") or "/"
+    return text
+
+
 def _classify_value_type(value: Any) -> PointerValueType | None:
     """Classifies a Python runtime value into an A2UI JSON Pointer value type."""
     if isinstance(value, bool):
@@ -659,6 +676,7 @@ def _append_sequence_pointers(
 
 
 _MAX_INSPECT_DEPTH = 32
+_MAX_INSPECT_POINTERS = 4096
 
 
 def _traverse_mapping(
@@ -672,11 +690,19 @@ def _traverse_mapping(
     secret_filter: Callable[[PointerSummary], bool] | None = None,
     exclude: Collection[str] = (),
     depth: int = 0,
+    seen: frozenset[int] = frozenset(),
 ) -> None:
     """Recursively walks `node` and appends `PointerSummary` entries to `out`."""
-    if depth >= _MAX_INSPECT_DEPTH:
+    if (
+        depth >= _MAX_INSPECT_DEPTH
+        or id(node) in seen
+        or len(out) >= _MAX_INSPECT_POINTERS
+    ):
         return
+    next_seen = seen | {id(node)}
     for raw_key, value in node.items():
+        if len(out) >= _MAX_INSPECT_POINTERS:
+            return
         raw_key_str = str(raw_key)
         if not raw_key_str or raw_key_str in _FORBIDDEN_POINTER_KEYS:
             continue
@@ -684,7 +710,7 @@ def _traverse_mapping(
         is_mutable = _is_mutable_path(path, mutable_set)
         if isinstance(value, Mapping):
             out.append(_summarize_mapping_node(path, value, raw_key_str, is_mutable))
-            if value:
+            if value and id(value) not in next_seen:
                 _traverse_mapping(
                     value,
                     path,
@@ -695,6 +721,7 @@ def _traverse_mapping(
                     secret_filter=secret_filter,
                     exclude=exclude,
                     depth=depth + 1,
+                    seen=next_seen,
                 )
             continue
         if isinstance(value, Sequence) and not isinstance(
@@ -735,7 +762,7 @@ def _validate_path_collection(paths: Collection[str], param_name: str) -> set[st
         raise TypeError(
             f"{param_name} must be a collection of JSON Pointer paths, not a string."
         )
-    return {str(p) for p in paths}
+    return {_normalize_pointer_path(p) for p in paths}
 
 
 def _inspect_payload_pointers(
@@ -773,10 +800,21 @@ _SECRET_EXACT_TOKENS = frozenset({
     "secret",
     "secrets",
     "authorization",
+    "bearer",
+    "jwt",
+    "csrf",
     "credential",
     "credentials",
     "passwd",
+    "pwd",
+    "passcode",
     "passphrase",
+    "otp",
+    "mfa",
+    "hmac",
+    "dsn",
+    "sid",
+    "signature",
     "apikey",
     "apikeys",
     "accesskey",
@@ -796,6 +834,11 @@ _SECRET_EXACT_TOKENS = frozenset({
     "authheader",
     "cvv",
     "cvc",
+})
+_SECRET_STANDALONE_TOKENS = frozenset({
+    "pass",
+    "pin",
+    "tokens",
 })
 _SECRET_SUFFIX_TOKENS = frozenset({
     "password",
@@ -882,14 +925,26 @@ _SECRET_TOKEN_PAIRS = frozenset({
     ("password", "confirmation"),
     ("password", "hash"),
     ("password", "digest"),
+    ("social", "security"),
+    ("account", "number"),
+    ("routing", "number"),
+    ("connection", "string"),
+    ("ssh", "key"),
+    ("ssh", "keys"),
+    ("database", "url"),
+    ("db", "url"),
+    ("mfa", "code"),
+    ("pass", "code"),
 })
 
 
 def _is_secret_key_name(key: str) -> bool:
     """Returns whether `key` names a credential or sensitive identifier using whole-token matching."""
-    tokens = _split_key_tokens(key)
+    tokens = tuple(tok for tok in _split_key_tokens(key) if not tok.isdigit())
     if not tokens:
         return False
+    if len(tokens) == 1 and tokens[0] in _SECRET_STANDALONE_TOKENS:
+        return True
     if any(tok in _SECRET_EXACT_TOKENS for tok in tokens):
         return True
     last = tokens[-1]
@@ -925,7 +980,12 @@ def is_secret_pointer(ptr: PointerSummary) -> bool:
 
 def _is_excluded_path(path: str, exclude: Collection[str]) -> bool:
     """Returns whether `path` equals or is nested under any entry in `exclude`."""
-    return any(path == ex or path.startswith(f"{ex}/") for ex in exclude)
+    norm_path = _normalize_pointer_path(path)
+    for raw_ex in exclude:
+        ex = _normalize_pointer_path(raw_ex)
+        if ex == "/" or norm_path == ex or norm_path.startswith(f"{ex}/"):
+            return True
+    return False
 
 
 def _is_excluded_array_element(
@@ -1255,6 +1315,8 @@ class _RedactionRules:
         """
         if not key or key in _FORBIDDEN_POINTER_KEYS:
             return True
+        if not _is_json_value(value):
+            return True
         if _is_excluded_path(path, self.exclude):
             return True
         esc_key = _escape_pointer_segment(key)
@@ -1328,12 +1390,13 @@ def _redact_value(
         if depth >= _MAX_INSPECT_DEPTH or id(value) in seen:
             return []
         next_seen = seen | {id(value)}
-        # An excluded element becomes None rather than being removed, so the
-        # indices of the elements after it stay the same.
+        # An excluded or non-JSON element becomes None rather than being removed,
+        # so the indices of the elements after it stay the same.
         return [
             (
                 None
                 if _is_excluded_path(f"{path}/{idx}", rules.exclude)
+                or not _is_json_value(item)
                 else _redact_value(
                     item,
                     f"{path}/{idx}",
@@ -1345,7 +1408,7 @@ def _redact_value(
             )
             for idx, item in enumerate(value)
         ]
-    return value
+    return value if _is_json_value(value) else None
 
 
 @experimental

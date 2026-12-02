@@ -1334,11 +1334,11 @@ async def test_model_cannot_pick_a_target_that_was_not_offered() -> None:
         macro_catalog_id=macro_cid,
         surface_templates=[needs_city],
     )
-    result = await binder.bind_tool_output(
-        "Show", "get_product", {"title": "A", "sku": "S", "inventory": 1}
-    )
-    assert result.abstained
-    assert result.reason == "unknown target choice 'template:weather'"
+    with pytest.raises(DecisionModelError, match="unknown candidate") as exc_info:
+        await binder.bind_tool_output(
+            "Show", "get_product", {"title": "A", "sku": "S", "inventory": 1}
+        )
+    assert exc_info.value.code == "DECISION_INVALID_OPTION"
     select_question = backend.batches[0].questions[0]
     assert select_question.id == "select:target"
     assert select_question.options == (tkey,)
@@ -1369,21 +1369,21 @@ async def test_rejects_answers_that_do_not_fit_their_question() -> None:
     hidden = binder_for(
         {f"bind:{tkey}:title": _answer(f"bind:{tkey}:title", {"/api_key": 0.9})}
     )
-    with pytest.raises(DecisionModelError, match="not one of the offered options"):
+    with pytest.raises(DecisionModelError, match="unknown candidate"):
         await hidden.fill_macro("Show", payload, macro_name="ProductCard")
 
     # Nor can an enum value the slot does not have.
     bad_enum = binder_for(
         {f"bind:{tkey}:variant": _answer(f"bind:{tkey}:variant", {"huge": 0.9})}
     )
-    with pytest.raises(DecisionModelError, match="not one of the offered options"):
+    with pytest.raises(DecisionModelError, match="unknown candidate"):
         await bad_enum.fill_macro("Show", payload, macro_name="ProductCard")
 
     # A boolean answer with no probability mass is not read as "no".
     empty_boolean = binder_for(
         {f"bind:{tkey}:in_stock": _answer(f"bind:{tkey}:in_stock", {})}
     )
-    with pytest.raises(DecisionModelError, match="no 'yes' or 'no' probability"):
+    with pytest.raises(DecisionModelError, match="boolean distribution"):
         await empty_boolean.fill_macro("Show", payload, macro_name="ProductCard")
 
     only_no = binder_for(
@@ -1478,9 +1478,9 @@ async def test_nan_target_probability_abstains_in_single_and_split_batches() -> 
             surface_templates=[ExpressSurfaceTemplate(spec, catalogs=[basic])],
             max_pairs=max_pairs,
         )
-        res = await binder.bind_tool_output("Weather", "get_weather", {"city": "NYC"})
-        assert res.abstained
-        assert "min_confidence" in res.reason
+        with pytest.raises(DecisionModelError) as exc_info:
+            await binder.bind_tool_output("Weather", "get_weather", {"city": "NYC"})
+        assert exc_info.value.code == "DECISION_CONTRACT_ERROR"
 
 
 @pytest.mark.asyncio

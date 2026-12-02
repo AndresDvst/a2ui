@@ -124,17 +124,18 @@ def coerce_decision_payload(
         The payload as a `Mapping` or a non-string `Sequence`.
 
     Raises:
-        TypeError: If the payload (after decoding) is neither a mapping nor a
-            non-string sequence.
-        ValueError: If a string payload is not valid JSON.
+        A2uiValidationError: If the payload is not valid JSON or (after
+            decoding) is neither a mapping nor a non-string sequence.
     """
     if isinstance(payload, str):
         try:
             decoded = json.loads(payload)
         except json.JSONDecodeError as exc:
-            raise ValueError(f"Payload string is not valid JSON: {exc.msg}") from exc
+            raise A2uiValidationError(
+                f"Payload string is not valid JSON: {exc.msg}"
+            ) from exc
         if isinstance(decoded, str):
-            raise TypeError(
+            raise A2uiValidationError(
                 "Payload must be a JSON object (Mapping) or array (Sequence), got"
                 " a JSON string."
             )
@@ -143,7 +144,7 @@ def coerce_decision_payload(
         return payload
     if isinstance(payload, Sequence) and not isinstance(payload, (bytes, bytearray)):
         return payload
-    raise TypeError(
+    raise A2uiValidationError(
         "Payload must be a JSON object (Mapping) or array (Sequence), got"
         f" {type(payload).__name__}."
     )
@@ -322,14 +323,40 @@ class DecisionDistribution:
     top_logit_margin: float | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.probabilities, Mapping):
+            raise A2uiValidationError(
+                "DecisionDistribution.probabilities must be a mapping, got"
+                f" {type(self.probabilities).__name__}."
+            )
         parsed: dict[str, float] = {}
         for k, v in self.probabilities.items():
-            if isinstance(v, bool):
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
                 raise A2uiValidationError(
-                    f"Probability for {k!r} must be a number, not bool ({v!r})."
+                    f"Probability for {k!r} must be a finite non-negative number,"
+                    f" not {type(v).__name__} ({v!r})."
                 )
-            parsed[str(k)] = float(v)
+            val = float(v)
+            if not math.isfinite(val) or val < 0.0:
+                raise A2uiValidationError(
+                    f"Probability for {k!r} must be finite and >= 0.0, got {v!r}."
+                )
+            parsed[str(k)] = val
         object.__setattr__(self, "probabilities", parsed)
+        if self.top_logit_margin is not None:
+            if isinstance(self.top_logit_margin, bool) or not isinstance(
+                self.top_logit_margin, (int, float)
+            ):
+                raise A2uiValidationError(
+                    "DecisionDistribution.top_logit_margin must be a finite number"
+                    f" or None, got {self.top_logit_margin!r}."
+                )
+            margin = float(self.top_logit_margin)
+            if not math.isfinite(margin):
+                raise A2uiValidationError(
+                    "DecisionDistribution.top_logit_margin must be finite, got"
+                    f" {self.top_logit_margin!r}."
+                )
+            object.__setattr__(self, "top_logit_margin", margin)
 
     def top_choice(self) -> tuple[str, float]:
         """Returns the highest-probability candidate and its score, or ('', 0.0)."""
@@ -492,6 +519,32 @@ class DecisionAnswer:
     question_id: str
     distribution: DecisionDistribution
     expected: float | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.question_id, str) or not self.question_id.strip():
+            raise A2uiValidationError(
+                "DecisionAnswer.question_id must be a non-empty string, got"
+                f" {self.question_id!r}."
+            )
+        if not isinstance(self.distribution, DecisionDistribution):
+            raise A2uiValidationError(
+                "DecisionAnswer.distribution must be a DecisionDistribution, got"
+                f" {type(self.distribution).__name__}."
+            )
+        if self.expected is not None:
+            if isinstance(self.expected, bool) or not isinstance(
+                self.expected, (int, float)
+            ):
+                raise A2uiValidationError(
+                    "DecisionAnswer.expected must be a finite number or None, got"
+                    f" {self.expected!r}."
+                )
+            exp = float(self.expected)
+            if not math.isfinite(exp):
+                raise A2uiValidationError(
+                    f"DecisionAnswer.expected must be finite, got {self.expected!r}."
+                )
+            object.__setattr__(self, "expected", exp)
 
     @property
     def yes(self) -> float:
@@ -673,7 +726,22 @@ class ActionSpec:
             raise A2uiValidationError(
                 f"Action {self.id!r}: label must be a non-empty string."
             )
-        object.__setattr__(self, "context", dict(self.context))
+        if self.scope is not None and (
+            not isinstance(self.scope, str) or not self.scope.startswith("/")
+        ):
+            raise A2uiValidationError(
+                f"Action {self.id!r}: scope must be a JSON Pointer starting with '/',"
+                f" got {self.scope!r}."
+            )
+        cleaned_context: dict[str, str] = {}
+        for ctx_key, ctx_ptr in self.context.items():
+            if not isinstance(ctx_ptr, str) or not ctx_ptr.startswith("/"):
+                raise A2uiValidationError(
+                    f"Action {self.id!r}: context pointer for {ctx_key!r} must start"
+                    f" with '/', got {ctx_ptr!r}."
+                )
+            cleaned_context[str(ctx_key)] = ctx_ptr
+        object.__setattr__(self, "context", cleaned_context)
 
 
 @dataclass(frozen=True)
@@ -714,7 +782,15 @@ class ExpressSurfaceSpec:
                 "ExpressSurfaceSpec.required_paths must be a sequence of JSON Pointers,"
                 " not a string."
             )
-        object.__setattr__(self, "required_paths", tuple(self.required_paths))
+        validated_paths: list[str] = []
+        for ptr in self.required_paths:
+            if not isinstance(ptr, str) or not ptr.startswith("/"):
+                raise A2uiValidationError(
+                    f"ExpressSurfaceSpec {self.id!r}: required_paths entry must start"
+                    f" with '/', got {ptr!r}."
+                )
+            validated_paths.append(ptr)
+        object.__setattr__(self, "required_paths", tuple(validated_paths))
 
 
 DecisionErrorCode: TypeAlias = Literal[
