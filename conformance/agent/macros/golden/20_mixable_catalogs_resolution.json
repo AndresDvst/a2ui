@@ -14,7 +14,10 @@
         {
           "component": "Column",
           "id": "root",
-          "children": ["brand_text", "basic_text"]
+          "children": [
+            "brand_text",
+            "basic_text"
+          ]
         },
         {
           "component": "Text",

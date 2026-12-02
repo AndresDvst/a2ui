@@ -32,9 +32,10 @@
         {
           "component": "Column",
           "id": "root__column_1",
-          "children": ["root__text_1", "root__innerbadgescoped_1"],
-          "justify": "start",
-          "align": "stretch"
+          "children": [
+            "root__text_1",
+            "root__innerbadgescoped_1"
+          ]
         },
         {
           "component": "Card",
@@ -59,7 +60,10 @@
         {
           "id": "root",
           "component": "ChartGrid",
-          "children": ["c_brand", "c_plain"]
+          "children": [
+            "c_brand",
+            "c_plain"
+          ]
         },
         {
           "component": "Chart",

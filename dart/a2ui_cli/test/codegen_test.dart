@@ -507,12 +507,18 @@ void main() {
 
       expect(
         code,
-        contains('sizes: Optional[Sequence[str]] = ["s", "m", "l"]'),
+        contains(
+          'sizes: Optional[Sequence[str]] = Field(\n'
+          '        default=None, json_schema_extra={"default": ["s", "m", "l"]}\n'
+          '    )',
+        ),
       );
       expect(
         code,
         contains(
-          'config: Optional[Mapping[str, Any]] = {"theme": "dark", "count": 42}',
+          'config: Optional[Mapping[str, Any]] = Field(\n'
+          '        default=None, json_schema_extra={"default": {"theme": "dark", "count": 42}}\n'
+          '    )',
         ),
       );
     });

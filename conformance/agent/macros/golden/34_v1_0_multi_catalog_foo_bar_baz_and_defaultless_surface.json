@@ -14,7 +14,10 @@
           "id": "root",
           "component": "FooPanel",
           "@catalogId": "https://example.com/catalogs/foo/v1/catalog.json",
-          "children": ["baz_1", "extra_bar_btn"]
+          "children": [
+            "baz_1",
+            "extra_bar_btn"
+          ]
         },
         {
           "component": "FooHeader",
@@ -46,7 +49,11 @@
           "component": "FooPanel",
           "id": "baz_1",
           "@catalogId": "https://example.com/catalogs/foo/v1/catalog.json",
-          "children": ["baz_1__fooheader_1", "baz_1__barbadge_1", "baz_1__barbutton_1"]
+          "children": [
+            "baz_1__fooheader_1",
+            "baz_1__barbadge_1",
+            "baz_1__barbutton_1"
+          ]
         },
         {
           "id": "extra_bar_btn",

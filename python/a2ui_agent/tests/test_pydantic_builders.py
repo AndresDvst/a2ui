@@ -549,15 +549,16 @@ def test_locally_defined_models_still_serialize_as_core_models():
 
 
 def test_bare_model_dump_keeps_children_nested():
-    """Verifies a builder tree stays inspectable outside a flatten pass."""
+    """Verifies a builder tree stays inspectable outside a flatten pass and omits unset schema defaults."""
     tree = Card(id="c", child=Text(id="t", text="Hi"))
     dumped = tree.model_dump(by_alias=True, exclude_none=True)
     assert dumped["child"] == {
         "component": "Text",
         "id": "t",
         "text": "Hi",
-        "variant": "body",
     }
+    assert Text(text="Hi").variant is None
+    assert Text.model_json_schema()["properties"]["variant"]["default"] == "body"
 
 
 # =============================================================================

@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **BREAKING CHANGE**: Generated catalog component builders in
+  `a2ui.builder.v0_9.catalogs.basic` and `a2ui.builder.v1_0.catalogs.basic`
+  (and `dart/a2ui_cli` Python output) no longer materialize unauthored JSON
+  Schema defaults onto wire payloads; optional fields now default to `None`
+  with the schema default recorded in `json_schema_extra["default"]` (matching
+  `a2ui.core.basic_catalog` and `typesafe_builder_api.blueprint.md`).
+  Recommended migration: pass optional properties explicitly (e.g.
+  `variant="body"`, `justify="start"`) when callers or tests expect those keys
+  in serialized payloads.
 - **BREAKING CHANGE**: `MacroExpander` now defaults `on_error` to `"raise"`
   (raising `A2uiValidationError` on runtime macro expansion failures) instead of
   `"passthrough"`, rejects duplicate macro names in `__init__`, rejects bare

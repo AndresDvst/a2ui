@@ -3342,16 +3342,12 @@ async def test_public_macro_expander_inspection_and_single_macro_helpers():
     assert not exp.has_macro("Missing")
 
     sync_out = exp.expand_macro("SyncHello", {"name": "Ada"}, instance_id="s1")
-    assert sync_out == [
-        {"component": "Text", "id": "s1", "text": "hi Ada", "variant": "body"}
-    ]
+    assert sync_out == [{"component": "Text", "id": "s1", "text": "hi Ada"}]
 
     async_out = await exp.aexpand_macro(
         "AsyncHello", {"name": "Grace"}, instance_id="a1"
     )
-    assert async_out == [
-        {"component": "Text", "id": "a1", "text": "async Grace", "variant": "body"}
-    ]
+    assert async_out == [{"component": "Text", "id": "a1", "text": "async Grace"}]
 
 
 def test_v10_macros_declaring_checks_and_accessibility_work_in_express_and_direct_json():

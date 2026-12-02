@@ -14,7 +14,10 @@
         {
           "id": "root",
           "component": "Column",
-          "children": ["t_basic", "t_brand"]
+          "children": [
+            "t_basic",
+            "t_brand"
+          ]
         },
         {
           "id": "t_basic",
@@ -66,7 +69,10 @@
           "id": "root",
           "component": "Column",
           "@catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
-          "children": ["t_recreated", "b_null_cid"]
+          "children": [
+            "t_recreated",
+            "b_null_cid"
+          ]
         },
         {
           "component": "Text",
