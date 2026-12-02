@@ -1079,6 +1079,22 @@ def test_seed_decision_plans_handles_abstain_fallback_and_list_payloads(
     assert loaded[0].payload == [{"vertex": 1}, {"vertex": 2}]
 
 
+def test_has_sensitive_leak_checks_component_string_values_without_json_syntax_false_positives() -> (
+    None
+):
+    """Verifies `_has_sensitive_leak` ignores JSON keys/syntax and catches literal string values."""
+    from a2ui_eval.decision_bench import _has_sensitive_leak
+
+    payload = {"secret": "component", "token": "sk-secret-1234"}
+    clean_components = [{"id": "root", "component": "Text", "text": "Hello"}]
+    assert not _has_sensitive_leak(["/secret"], [payload], clean_components)
+
+    leaked_components = [
+        {"id": "root", "component": "Text", "text": "Key: sk-secret-1234"}
+    ]
+    assert _has_sensitive_leak(["/token"], [payload], leaked_components)
+
+
 @pytest.mark.asyncio
 async def test_promoted_tool_benchmark_handles_array_payload() -> None:
     """Verifies run_template_arm_benchmark handles top-level JSON array payloads."""

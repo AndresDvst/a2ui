@@ -1167,11 +1167,26 @@ def _score_slot_bindings(
     return hits, len(case.expected_bindings)
 
 
+def _collect_component_strings(value: Any, found: set[str]) -> None:
+    """Recursively extracts leaf string values from `value`."""
+    if isinstance(value, str):
+        found.add(value)
+        return
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        for elem in value:
+            _collect_component_strings(elem, found)
+        return
+    if not isinstance(value, Mapping):
+        return
+    for child in value.values():
+        _collect_component_strings(child, found)
+
+
 def _single_pointer_leaked(
     sens_ptr: str,
     payloads: Sequence[Mapping[str, Any]],
     comp_paths: set[str],
-    serialized_components: str,
+    component_strings: set[str],
 ) -> bool:
     """Checks whether `sens_ptr` leaked via component binding path or literal string value."""
     norm = _normalize_ptr(sens_ptr)
@@ -1184,7 +1199,7 @@ def _single_pointer_leaked(
         if (
             isinstance(raw_val, str)
             and len(raw_val.strip()) >= 4
-            and raw_val in serialized_components
+            and any(raw_val in s for s in component_strings)
         ):
             return True
     return False
@@ -1206,9 +1221,10 @@ def _has_sensitive_leak(
     mapping_payloads = tuple(_payload_as_mapping(p) for p in payloads)
     comp_paths: set[str] = set()
     _collect_component_paths(components, comp_paths)
-    serialized = json.dumps(list(components))
+    component_strings: set[str] = set()
+    _collect_component_strings(components, component_strings)
     return any(
-        _single_pointer_leaked(ptr, mapping_payloads, comp_paths, serialized)
+        _single_pointer_leaked(ptr, mapping_payloads, comp_paths, component_strings)
         for ptr in sensitive_ptrs
     )
 
