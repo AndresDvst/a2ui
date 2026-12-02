@@ -203,3 +203,15 @@ def test_layout_conformance(case: Mapping[str, Any]) -> None:
         _run_expand_block_case(case)
     else:
         pytest.fail(f"Unknown conformance case kind: {kind!r}")
+
+
+@pytest.mark.parametrize(
+    "bad_value", [{}, {"label": ""}, {"label": "  "}, {"label": 123}]
+)
+def test_action_spec_from_block_value_requires_non_empty_label(
+    bad_value: Mapping[str, Any],
+) -> None:
+    from a2ui.core import A2uiValidationError
+
+    with pytest.raises(A2uiValidationError, match="label"):
+        ActionSpec.from_block_value("submit", bad_value)

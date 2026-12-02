@@ -823,11 +823,17 @@ class ActionSpec:
                 f"Action {action_id!r}: unknown option keys {unknown}; allowed"
                 f" keys are {sorted(_ACTION_OPTION_KEYS)}."
             )
+        label = value.get("label")
+        if not isinstance(label, str) or not label.strip():
+            raise A2uiValidationError(
+                f"Action {action_id!r}: label is required and must be a non-empty"
+                " string."
+            )
         scope = value.get("scope")
         key = value.get("key")
         return cls(
             id=action_id,
-            label=value.get("label", ""),
+            label=label,
             scope=None if scope is None else _action_pointer(action_id, "scope", scope),
             key=None if key is None else str(key),
             context=_action_context(action_id, value.get("context")),
