@@ -29,6 +29,7 @@ from a2ui.catalog_transformers import (
     BoundCatalogMessageTransformer,
     CatalogMessageTransformer,
     ComponentPruningTransformer,
+    FunctionPruningTransformer,
 )
 from a2ui.constants import CATALOG_COMPONENTS_KEY
 from a2ui.core import (
@@ -292,6 +293,7 @@ class MacroExpander(CatalogMessageTransformer):
         macros: Sequence[Callable[..., Any] | _MacroMetadata] | None = None,
         *,
         passthrough_components: Sequence[str] | None = None,
+        passthrough_functions: Sequence[str] | None = None,
         catalog_id: str | None = None,
         base_catalogs: Sequence[CatalogApi] | None = None,
         protocol_version: str | ProtocolVersion | None = None,
@@ -307,6 +309,13 @@ class MacroExpander(CatalogMessageTransformer):
                 components are retained from the source catalog alongside the macros.
                 Passing an empty sequence ([]) retains zero source catalog components,
                 exposing exclusively the macros.
+            passthrough_functions: Optional sequence of function names from the source
+                catalog to pass through to the inference catalog. If None (default), all
+                source catalog functions pass through. Passing an empty sequence ([])
+                prunes all source catalog functions from inference catalogs (and in v1.0,
+                when combined with ``passthrough_components=[]``, drops empty base
+                catalogs from the inference catalog list while keeping them registered
+                for transport ``catalogId`` stamping).
             catalog_id: Optional catalog ID the macros belong to. When set, a macro
                 component expands only if its explicit ``catalogId``, or the default
                 ``catalogId`` of its surface as seen in ``createSurface`` (or passed via
@@ -384,6 +393,9 @@ class MacroExpander(CatalogMessageTransformer):
         )
         self.passthrough_components: set[str] | None = (
             set(passthrough_components) if passthrough_components is not None else None
+        )
+        self.passthrough_functions: set[str] | None = (
+            set(passthrough_functions) if passthrough_functions is not None else None
         )
         self.catalog_id: str | None = catalog_id
         self._catalog_base_components: dict[str, set[str]] = {}
@@ -514,6 +526,11 @@ class MacroExpander(CatalogMessageTransformer):
             if self.passthrough_components is not None
             else None
         )
+        clone.passthrough_functions = (
+            set(self.passthrough_functions)
+            if self.passthrough_functions is not None
+            else None
+        )
         clone.catalog_id = self.catalog_id
         clone._catalog_base_components = {
             cid: set(names) for cid, names in self._catalog_base_components.items()
@@ -566,22 +583,32 @@ class MacroExpander(CatalogMessageTransformer):
                 c.catalog_id == self.catalog_id for c in catalogs
             )
             out: list[CatalogApi] = []
-            pruner = (
+            comp_pruner = (
                 ComponentPruningTransformer(sorted(self.passthrough_components))
                 if self.passthrough_components is not None
                 else None
             )
+            func_pruner = (
+                FunctionPruningTransformer(sorted(self.passthrough_functions))
+                if self.passthrough_functions is not None
+                else None
+            )
             for c in catalogs:
                 if has_matching_catalog_id and c.catalog_id == self.catalog_id:
-                    out.append(
-                        self.transform_to_inference_catalog(
-                            c, _register_base=register_base
-                        )
+                    transformed = self.transform_to_inference_catalog(
+                        c, _register_base=register_base
                     )
-                elif pruner is not None:
-                    out.append(pruner.transform(c))
                 else:
-                    out.append(c)
+                    transformed = c
+                    if comp_pruner is not None:
+                        transformed = comp_pruner.transform(transformed)
+                    if func_pruner is not None:
+                        transformed = func_pruner.transform(transformed)
+                # Drop base catalogs that retain neither components nor functions
+                # from the inference catalog list (they remain registered on self
+                # so lowered primitives and function calls still stamp catalogId).
+                if transformed.components or transformed.functions:
+                    out.append(transformed)
             if not has_matching_catalog_id and self.macros:
                 out.append(self.to_catalog())
             return out
@@ -649,7 +676,14 @@ class MacroExpander(CatalogMessageTransformer):
             for m in self.macros:
                 _validate_v1_0_macro_name(m.name)
 
-        schema_copy: dict[str, Any] = base_catalog.to_json()
+        working_catalog = (
+            FunctionPruningTransformer(sorted(self.passthrough_functions)).transform(
+                base_catalog
+            )
+            if self.passthrough_functions is not None
+            else base_catalog
+        )
+        schema_copy: dict[str, Any] = working_catalog.to_json()
         comps_map: dict[str, Any] = dict(schema_copy.get(CATALOG_COMPONENTS_KEY, {}))
         defs_map = schema_copy.get("$defs")
         if isinstance(defs_map, dict):

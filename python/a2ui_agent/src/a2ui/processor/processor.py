@@ -72,6 +72,7 @@ class A2uiRequestProcessor:
         transformers: (
             Sequence[CatalogTransformer | MessageTransformer]
             | TransformerPipeline
+            | BoundCatalogMessageTransformer
             | None
         ) = None,
     ):
@@ -100,7 +101,9 @@ class A2uiRequestProcessor:
             raise A2uiCatalogError("At least one active catalog is required.")
         self._active_catalogs = list(catalogs)
         self._bound_pipeline: BoundCatalogMessageTransformer | None = None
-        if transformers is not None:
+        if isinstance(transformers, BoundCatalogMessageTransformer):
+            self._bound_pipeline = transformers
+        elif transformers is not None:
             pipeline = (
                 transformers
                 if isinstance(transformers, TransformerPipeline)

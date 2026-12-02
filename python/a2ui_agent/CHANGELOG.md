@@ -16,6 +16,15 @@
   onto non-checkable registered base components. Recommended migration: pass
   `on_error="passthrough"` explicitly if legacy fallback behavior is needed
   ([#2748](https://github.com/a2ui-project/a2ui/issues/2748)).
+- Add `passthrough_functions` to `MacroExpander` (dropping empty base catalogs
+  from v1.0 `inference_catalogs` while keeping them registered for transport
+  `catalogId` stamping), compact Express grammar rules and all prompt/skill
+  generators to omit unused features and empty component/function sections for
+  0-component or macro-only catalogs
+  ([#4414](https://github.com/a2ui-project/a2ui/issues/4414)), and add opt-in
+  `filter_examples_to_active_catalogs` on `A2uiGenerator` for eager validation
+  and per-session multi-catalog example filtering
+  ([#2895](https://github.com/a2ui-project/a2ui/issues/2895)).
 - Add `TransformerPipeline`, `MessageTransformer`, `CatalogMessageTransformer`,
   `BoundCatalogMessageTransformer`, `AsyncResponseStream`, and optional
   `catalog_id` scoping on `ComponentPruningTransformer` /

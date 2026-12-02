@@ -263,10 +263,11 @@ class AtomPromptGenerator(PromptGenerator):
         if len(self.schema_helpers) <= 1:
             default_helper = self._default_helper()
             return self._catalog_body(default_helper) if default_helper else ""
-        sections = [
-            f"## Catalog `{cat_id}`\n\n{self._catalog_body(helper)}"
-            for cat_id, helper in self.schema_helpers.items()
-        ]
+        sections = []
+        for cat_id, helper in self.schema_helpers.items():
+            body = self._catalog_body(helper)
+            if body:
+                sections.append(f"## Catalog `{cat_id}`\n\n{body}")
         return "\n\n".join(sections)
 
     def _catalog_body(self, helper: CatalogSchemaHelper) -> str:
