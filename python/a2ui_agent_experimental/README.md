@@ -23,7 +23,7 @@ Available in `a2ui.experimental.decision`:
 - `a2ui.experimental.decision.gated`: Boolean region gating and mutually exclusive variants over A2UI v1.0 templates (`GatedTemplateEvaluator`, `GatedTemplateSpec`, `extract_gates_and_variants`, `prune_components`).
 - `a2ui.experimental.decision.prose`: Decision-gated prose-to-surface upgrade with flat typed field extraction (`ProseSurfaceUpgrader`, `ProseTemplateSpec`, `TypedFieldSpec`, `StructuredOutputExtractor`, `DeterministicMockExtractor`).
 
-Public APIs consumed from `a2ui-agent-sdk` (see [Extending A2UI with the Public APIs](../extending_a2ui.md) for a walkthrough of building third-party extensions on these APIs):
+Public APIs consumed from `a2ui-agent-sdk` (see [How to Extend the A2UI SDK](../../docs/site/src/content/docs/guides/extending-the-sdk.mdx) for a walkthrough of building third-party extensions on these APIs):
 
 - `a2ui.utils.CatalogSchemaInspector`, `a2ui.utils.PropertyInfo`, `a2ui.utils.resolve_default_catalog_id`: Read-only catalog schema inspection (`CatalogSchemaInspector` is `@experimental` and scheduled to be superseded by `CatalogModel`).
 - `a2ui.transformers.macros.MacroExpander`: Builds inference catalogs from `@macro` functions with `transform_catalogs` and transforms macro components with `transform_to_transport`. Pass `on_collision="shadow_any_base"` (or `"shadow_same_catalog"`) to drop a macro whose name a base catalog already defines.
