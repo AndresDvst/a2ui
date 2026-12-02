@@ -23,10 +23,30 @@ from pathlib import Path
 import pytest
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
+TESTS_ROOT = Path(__file__).resolve().parents[1] / "tests"
 EXPERIMENTAL_ROOT = SRC_ROOT / "a2ui" / "experimental"
 SOURCE_FILES = sorted(EXPERIMENTAL_ROOT.rglob("*.py"))
+TEST_FILES = [
+    p for p in sorted(TESTS_ROOT.rglob("*.py")) if p != Path(__file__).resolve()
+]
 
 _REFLECTIVE_ATTR_FUNCS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
+_ALLOWED_PUBLIC_FACADES = frozenset({
+    "a2ui.builder.v0_9",
+    "a2ui.builder.v0_9_1",
+    "a2ui.builder.v1_0",
+    "a2ui.core",
+    "a2ui.core.basic_catalog",
+    "a2ui.core.schema",
+    "a2ui.inference_formats.direct_json",
+    "a2ui.inference_formats.express",
+    "a2ui.parser",
+    "a2ui.transformers.macros",
+    "a2ui.utils",
+})
+_ALLOWED_TEST_FACADES = _ALLOWED_PUBLIC_FACADES | frozenset({
+    "a2ui.experimental.decision",
+})
 
 
 def _owner_package_name(rel_path: Path) -> str:
@@ -68,29 +88,57 @@ def _absolute_module(node: ast.ImportFrom, rel_path: Path) -> str:
     return ".".join([*base, *([node.module] if node.module else [])])
 
 
-def _check_import_from(
-    node: ast.ImportFrom, rel_path: Path, violations: list[str]
-) -> None:
-    """Validates a `from a2ui.* import ...` statement against target `__all__`."""
-    owner_package = _owner_package_name(rel_path)
-    module = _absolute_module(node, rel_path)
-    if not _is_external_a2ui_module(module, owner_package):
-        return
+def _check_external_module(
+    module: str,
+    lineno: int,
+    rel_path: Path,
+    allowed_facades: frozenset[str],
+    violations: list[str],
+) -> object | None:
+    """Validates that `module` is an allowed public facade and returns it."""
     if _has_private_segment(module):
         violations.append(
-            f"{rel_path}:{node.lineno}: external module '{module}' contains a"
+            f"{rel_path}:{lineno}: external module '{module}' contains a"
             " private segment (deep internal import)"
         )
-        return
-    mod_obj = importlib.import_module(module)
-    raw_all = getattr(mod_obj, "__all__", None)
-    if raw_all is None:
+        return None
+    if module not in allowed_facades:
         violations.append(
-            f"{rel_path}:{node.lineno}: external module '{module}' does not"
+            f"{rel_path}:{lineno}: external module '{module}' is not an"
+            " allowed top-level public facade (deep internal import)"
+        )
+        return None
+    mod_obj = importlib.import_module(module)
+    if getattr(mod_obj, "__all__", None) is None:
+        violations.append(
+            f"{rel_path}:{lineno}: external module '{module}' does not"
             " define __all__ (deep internal import)"
         )
+        return None
+    return mod_obj
+
+
+def _check_import_from(
+    node: ast.ImportFrom,
+    rel_path: Path,
+    violations: list[str],
+    *,
+    owner_package: str | None = None,
+    allowed_facades: frozenset[str] = _ALLOWED_PUBLIC_FACADES,
+) -> None:
+    """Validates a `from a2ui.* import ...` statement against allowed facades."""
+    owner = (
+        owner_package if owner_package is not None else _owner_package_name(rel_path)
+    )
+    module = _absolute_module(node, rel_path)
+    if not _is_external_a2ui_module(module, owner):
         return
-    public_all = set(raw_all)
+    mod_obj = _check_external_module(
+        module, node.lineno, rel_path, allowed_facades, violations
+    )
+    if mod_obj is None:
+        return
+    public_all = set(getattr(mod_obj, "__all__", ()))
     for alias in node.names:
         if alias.name == "*":
             violations.append(
@@ -104,24 +152,50 @@ def _check_import_from(
             )
 
 
-def _check_import(node: ast.Import, rel_path: Path, violations: list[str]) -> None:
-    """Validates an `import a2ui.*` statement targets a public facade barrel."""
-    owner_package = _owner_package_name(rel_path)
+def _check_import(
+    node: ast.Import,
+    rel_path: Path,
+    violations: list[str],
+    *,
+    owner_package: str | None = None,
+    allowed_facades: frozenset[str] = _ALLOWED_PUBLIC_FACADES,
+) -> None:
+    """Validates an `import a2ui.*` statement targets an allowed public facade."""
+    owner = (
+        owner_package if owner_package is not None else _owner_package_name(rel_path)
+    )
     for alias in node.names:
-        if not _is_external_a2ui_module(alias.name, owner_package):
+        if not _is_external_a2ui_module(alias.name, owner):
             continue
-        if _has_private_segment(alias.name):
-            violations.append(
-                f"{rel_path}:{node.lineno}: external module '{alias.name}'"
-                " contains a private segment (deep internal import)"
-            )
-            continue
-        mod_obj = importlib.import_module(alias.name)
-        if getattr(mod_obj, "__all__", None) is None:
-            violations.append(
-                f"{rel_path}:{node.lineno}: external module '{alias.name}' does"
-                " not define __all__ (deep internal import)"
-            )
+        _check_external_module(
+            alias.name, node.lineno, rel_path, allowed_facades, violations
+        )
+
+
+def _check_import_module_call(
+    node: ast.Call,
+    rel_path: Path,
+    violations: list[str],
+    *,
+    owner_package: str | None = None,
+    allowed_facades: frozenset[str] = _ALLOWED_PUBLIC_FACADES,
+) -> None:
+    """Flags `importlib.import_module('a2ui....')` targeting non-facade modules."""
+    is_import_module = (
+        isinstance(node.func, ast.Attribute) and node.func.attr == "import_module"
+    ) or (isinstance(node.func, ast.Name) and node.func.id == "import_module")
+    if not is_import_module or not node.args:
+        return
+    first = node.args[0]
+    if not isinstance(first, ast.Constant) or not isinstance(first.value, str):
+        return
+    module = first.value
+    owner = (
+        owner_package if owner_package is not None else _owner_package_name(rel_path)
+    )
+    if not _is_external_a2ui_module(module, owner):
+        return
+    _check_external_module(module, node.lineno, rel_path, allowed_facades, violations)
 
 
 def _is_macro_dunder_call(node: ast.Call) -> bool:
@@ -190,6 +264,81 @@ def test_relative_imports_resolve_against_the_importing_package() -> None:
     assert resolve("from .. import other") == "a2ui.experimental"
 
 
+def _scan_ast_for_violations(
+    source: str,
+    rel_path: Path,
+    *,
+    owner_package: str | None = None,
+    allowed_facades: frozenset[str] = _ALLOWED_PUBLIC_FACADES,
+) -> list[str]:
+    """Scans Python `source` for public API boundary violations."""
+    tree = ast.parse(source, filename=str(rel_path))
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            _check_import_from(
+                node,
+                rel_path,
+                violations,
+                owner_package=owner_package,
+                allowed_facades=allowed_facades,
+            )
+        elif isinstance(node, ast.Import):
+            _check_import(
+                node,
+                rel_path,
+                violations,
+                owner_package=owner_package,
+                allowed_facades=allowed_facades,
+            )
+        elif isinstance(node, ast.Attribute) and node.attr == "__a2ui_macro__":
+            violations.append(
+                f"{rel_path}:{node.lineno}: direct '__a2ui_macro__' attribute"
+                " access is forbidden; read macro schemas through"
+                " a2ui.transformers.macros.MacroExpander.to_catalog"
+            )
+        elif isinstance(node, ast.Call):
+            if _is_macro_dunder_call(node):
+                violations.append(
+                    f"{rel_path}:{node.lineno}: reflective '__a2ui_macro__' access"
+                    " is forbidden; read macro schemas through"
+                    " a2ui.transformers.macros.MacroExpander.to_catalog"
+                )
+            _check_import_module_call(
+                node,
+                rel_path,
+                violations,
+                owner_package=owner_package,
+                allowed_facades=allowed_facades,
+            )
+    return violations
+
+
+def test_boundary_guard_rejects_deep_and_dynamic_imports() -> None:
+    rel_path = Path("a2ui/experimental/decision/probe.py")
+    assert _scan_ast_for_violations(
+        "from a2ui.utils.catalog_inspector import CatalogSchemaInspector\n",
+        rel_path,
+    )
+    assert _scan_ast_for_violations(
+        "import a2ui.utils.catalog_inspector as ci\n",
+        rel_path,
+    )
+    assert _scan_ast_for_violations(
+        "import importlib\nimportlib.import_module('a2ui.utils._schema_helper')\n",
+        rel_path,
+    )
+    assert _scan_ast_for_violations(
+        "from a2ui.utils._schema_helper import X\n",
+        rel_path,
+    )
+    assert not _scan_ast_for_violations(
+        "from a2ui.utils import CatalogSchemaInspector\n",
+        rel_path,
+    )
+
+
 @pytest.mark.parametrize(
     "path",
     SOURCE_FILES,
@@ -197,27 +346,28 @@ def test_relative_imports_resolve_against_the_importing_package() -> None:
 )
 def test_external_a2ui_imports_stay_on_public_facades(path: Path) -> None:
     rel_path = path.relative_to(SRC_ROOT)
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    violations: list[str] = []
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            _check_import_from(node, rel_path, violations)
-        elif isinstance(node, ast.Import):
-            _check_import(node, rel_path, violations)
-        elif isinstance(node, ast.Attribute) and node.attr == "__a2ui_macro__":
-            violations.append(
-                f"{rel_path}:{node.lineno}: direct '__a2ui_macro__' attribute"
-                " access is forbidden; read macro schemas through"
-                " a2ui.transformers.macros.MacroExpander.to_catalog"
-            )
-        elif isinstance(node, ast.Call) and _is_macro_dunder_call(node):
-            violations.append(
-                f"{rel_path}:{node.lineno}: reflective '__a2ui_macro__' access"
-                " is forbidden; read macro schemas through"
-                " a2ui.transformers.macros.MacroExpander.to_catalog"
-            )
-
+    violations = _scan_ast_for_violations(
+        path.read_text(encoding="utf-8"),
+        rel_path,
+    )
     assert not violations, "Public API boundary violations found:\n" + "\n".join(
+        violations
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    TEST_FILES,
+    ids=[str(p.relative_to(TESTS_ROOT)) for p in TEST_FILES],
+)
+def test_test_files_stay_on_public_facades(path: Path) -> None:
+    rel_path = Path("tests") / path.relative_to(TESTS_ROOT)
+    violations = _scan_ast_for_violations(
+        path.read_text(encoding="utf-8"),
+        rel_path,
+        owner_package="__tests__",
+        allowed_facades=_ALLOWED_TEST_FACADES,
+    )
+    assert not violations, "Public API boundary violations in tests:\n" + "\n".join(
         violations
     )

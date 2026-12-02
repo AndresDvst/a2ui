@@ -25,7 +25,6 @@ from .ask import DecisionAnswers, QuestionSpec, ask, choice, score, yes_no
 from .catalog_graph import CatalogDecisionGraph
 from .mock import MockDecisionModel, ScriptedAnswerSpec
 from .models import (
-    ActionSpec,
     ComponentKey,
     ComponentNodeSpec,
     ComponentSlot,
@@ -37,7 +36,6 @@ from .models import (
     DecisionModel,
     DecisionModelError,
     DecisionQuestion,
-    ExpressSurfaceSpec,
     InputPart,
     MediaInputPart,
     MediaModality,
@@ -46,7 +44,6 @@ from .models import (
     SemanticType,
     SlotKind,
     TextInputPart,
-    coerce_decision_payload,
 )
 from .payload_inspector import (
     DefaultSecretFilter,
@@ -69,7 +66,6 @@ from .semantic_types import (
 )
 
 __all__ = [
-    "ActionSpec",
     "BasicEnglishTypeClassifier",
     "Calibration",
     "CatalogDecisionGraph",
@@ -86,7 +82,6 @@ __all__ = [
     "DecisionModelError",
     "DecisionQuestion",
     "DefaultSecretFilter",
-    "ExpressSurfaceSpec",
     "InputPart",
     "MediaInputPart",
     "MediaModality",
@@ -105,7 +100,6 @@ __all__ = [
     "ask",
     "choice",
     "classify_scalar",
-    "coerce_decision_payload",
     "humanize_key",
     "inspect_pointers",
     "invoke_decision_model",

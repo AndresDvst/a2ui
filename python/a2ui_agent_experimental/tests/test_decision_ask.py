@@ -293,26 +293,13 @@ async def test_ask_round2_hardening_copy_pickle_register_and_pick_nan_abstain() 
     with pytest.raises(A2uiValidationError, match="not both"):
         await ask(recording, {"a": 1}, shared_context={"b": 2}, ok=yes_no("Ok?"))
 
-    # DecisionAnswer.pick() fails closed on NaN/all-zero and supports abstain_label=None.
-    assert (
-        DecisionAnswer("q", DecisionDistribution({"a": float("nan"), "b": 0.4})).pick(
-            min_probability=0.5
-        )
-        is None
-    )
-    assert (
-        DecisionAnswer("q", DecisionDistribution({"a": 0.6, "b": float("nan")})).pick(
-            min_margin=0.5
-        )
-        is None
-    )
-    assert (
-        DecisionAnswer(
-            "q",
-            DecisionDistribution({"a": 0.9, "b": 0.1}, top_logit_margin=float("nan")),
-        ).pick(min_logit_margin=2.0)
-        is None
-    )
+    # DecisionDistribution rejects non-finite probabilities and top_logit_margin.
+    with pytest.raises(A2uiValidationError, match="finite"):
+        DecisionDistribution({"a": float("nan"), "b": 0.4})
+    with pytest.raises(A2uiValidationError, match="finite"):
+        DecisionDistribution({"a": 0.6, "b": float("nan")})
+    with pytest.raises(A2uiValidationError, match="top_logit_margin"):
+        DecisionDistribution({"a": 0.9, "b": 0.1}, top_logit_margin=float("nan"))
     assert (
         DecisionAnswer("q", DecisionDistribution({"a": 0.0, "b": 0.0})).pick() is None
     )
@@ -357,8 +344,102 @@ async def test_ask_rejects_non_mapping_shared_context_and_negative_or_bool_probs
             shared_context="not-a-mapping",  # type: ignore[arg-type]
             ok=yes_no("Ok?"),
         )
-    with pytest.raises(A2uiValidationError, match="not bool"):
+    with pytest.raises(A2uiValidationError, match="bool"):
         DecisionDistribution({"yes": True})  # type: ignore[dict-item]
-    assert (
-        DecisionAnswer("q", DecisionDistribution({"a": 0.9, "b": -0.1})).pick() is None
+    with pytest.raises(A2uiValidationError, match="finite"):
+        DecisionDistribution({"a": 0.9, "b": -0.1})
+    with pytest.raises(A2uiValidationError, match="str"):
+        DecisionDistribution({"a": "0.9"})  # type: ignore[dict-item]
+    with pytest.raises(A2uiValidationError, match="top_logit_margin"):
+        DecisionDistribution({"a": 0.9}, top_logit_margin="2.0")  # type: ignore[arg-type]
+    with pytest.raises(A2uiValidationError, match="question_id"):
+        DecisionAnswer(["q"], DecisionDistribution({"yes": 0.9}))  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("spec", "probs", "expected_code"),
+    [
+        (choice("Pick", ["a", "b"]), {"bogus": 1.0}, "DECISION_INVALID_OPTION"),
+        (choice("Pick", ["a", "b"]), {"a": 2.0, "b": 1.0}, "DECISION_CONTRACT_ERROR"),
+        (yes_no("Ok?"), {"yes": 5.0}, "DECISION_CONTRACT_ERROR"),
+        (yes_no("Ok?"), {"yes": float("nan")}, "DECISION_CONTRACT_ERROR"),
+        (choice("Pick", ["a", "b"]), {"a": "0.9"}, "DECISION_CONTRACT_ERROR"),
+    ],
+)
+async def test_ask_rejects_invalid_model_distributions(
+    spec: QuestionSpec,
+    probs: dict[str, Any],
+    expected_code: str,
+) -> None:
+    async def bad_model(batch: DecisionBatch) -> list[DecisionAnswer]:
+        return [DecisionAnswer(batch.questions[0].id, DecisionDistribution(probs))]
+
+    with pytest.raises(DecisionModelError) as exc_info:
+        await ask(bad_model, "state", q=spec)
+    assert exc_info.value.code == expected_code
+
+
+@pytest.mark.asyncio
+async def test_ask_normalizes_boolean_and_computes_score_expected() -> None:
+    async def raw_model(batch: DecisionBatch) -> list[DecisionAnswer]:
+        by_id = {q.id: q for q in batch.questions}
+        return [
+            DecisionAnswer(
+                by_id["flag"].id,
+                DecisionDistribution({"yes": 0.8}, top_logit_margin=1.5),
+            ),
+            DecisionAnswer(
+                by_id["rating"].id,
+                DecisionDistribution({"lo": 0.0, "hi": 1.0}),
+            ),
+        ]
+
+    answers = await ask(
+        raw_model,
+        "state",
+        flag=yes_no("Show?"),
+        rating=score("Rate", ["lo", "hi"]),
     )
+    assert answers.flag.distribution.probabilities == {
+        "yes": pytest.approx(0.8),
+        "no": pytest.approx(0.2),
+    }
+    assert answers.flag.distribution.top_logit_margin == pytest.approx(1.5)
+    assert answers.rating.expected == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_invoke_decision_model_reports_contract_errors_not_backend_errors() -> (
+    None
+):
+    def sync_model(_batch: DecisionBatch) -> list[DecisionAnswer]:
+        return []
+
+    with pytest.raises(DecisionModelError) as sync_exc:
+        await ask(sync_model, "state", ok=yes_no("Ok?"))  # type: ignore[arg-type]
+    assert sync_exc.value.code == "DECISION_CONTRACT_ERROR"
+
+    async def invalid_dist_model(_batch: DecisionBatch) -> list[DecisionAnswer]:
+        return [
+            DecisionAnswer(
+                "ok", DecisionDistribution({"yes": True})  # type: ignore[dict-item]
+            )
+        ]
+
+    with pytest.raises(DecisionModelError) as dist_exc:
+        await ask(invalid_dist_model, "state", ok=yes_no("Ok?"))
+    assert dist_exc.value.code == "DECISION_CONTRACT_ERROR"
+
+    async def bypassed_unhashable_qid_model(
+        _batch: DecisionBatch,
+    ) -> list[DecisionAnswer]:
+        bad = object.__new__(DecisionAnswer)
+        object.__setattr__(bad, "question_id", ["ok"])
+        object.__setattr__(bad, "distribution", DecisionDistribution({"yes": 1.0}))
+        object.__setattr__(bad, "expected", None)
+        return [bad]
+
+    with pytest.raises(DecisionModelError) as qid_exc:
+        await ask(bypassed_unhashable_qid_model, "state", ok=yes_no("Ok?"))
+    assert qid_exc.value.code == "DECISION_CONTRACT_ERROR"

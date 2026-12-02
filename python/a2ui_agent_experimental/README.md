@@ -16,11 +16,11 @@ This package depends only on `a2ui-core` and `a2ui-agent-sdk`, with no dependenc
 
 Available in `a2ui.experimental.decision`:
 
-- `DecisionModel`, `DecisionBatch`, `DecisionQuestion`, `DecisionAnswer`, `DecisionDistribution`, `DecisionModelError`: Vendor-agnostic contract and data models for structured decision batches.
+- `DecisionModel`, `DecisionBatch`, `DecisionQuestion`, `QuestionKind`, `DecisionAnswer`, `DecisionDistribution`, `DecisionModelError`, `DecisionErrorCode`, `ConversationTurn`, `InputPart`, `TextInputPart`, `MediaInputPart`, `MediaModality`, `MediaResolution`: Vendor-agnostic contract, multimodal inputs, and data models for structured decision batches.
 - `ask`, `yes_no`, `choice`, `score`, `QuestionSpec`, `DecisionAnswers`: Ergonomic helpers for composing and invoking decision batches.
-- `CatalogDecisionGraph`, `ComponentNodeSpec`, `ComponentSlot`, `SlotKind`: Catalog-agnostic component and slot graph built on `a2ui.utils.CatalogSchemaInspector`.
-- `inspect_pointers`, `redact_payload`, `PointerSummary`, `DefaultSecretFilter`, `BasicEnglishTypeClassifier`, `SemanticType`: RFC 6901 JSON Pointer inspection, semantic classification, and secret redaction for structured payloads.
-- `MockDecisionModel`, `Calibration`, `answer_from_distribution`, `invoke_decision_model`: Deterministic offline model and calibration utilities for testing and evaluation.
+- `CatalogDecisionGraph`, `ComponentKey`, `ComponentNodeSpec`, `ComponentSlot`, `SlotKind`: Catalog-agnostic component and slot graph built on `a2ui.utils.CatalogSchemaInspector`.
+- `inspect_pointers`, `redact_payload`, `PointerSummary`, `PointerValueType`, `DefaultSecretFilter`, `is_secret_pointer`, `PointerTypeClassifier`, `BasicEnglishTypeClassifier`, `SemanticType`, `classify_scalar`, `humanize_key`: RFC 6901 JSON Pointer inspection, semantic classification, and secret redaction for structured payloads.
+- `MockDecisionModel`, `ScriptedAnswerSpec`, `Calibration`, `answer_from_distribution`, `invoke_decision_model`: Deterministic offline model and calibration utilities for testing and evaluation.
 
 Public APIs consumed from `a2ui-agent-sdk`:
 

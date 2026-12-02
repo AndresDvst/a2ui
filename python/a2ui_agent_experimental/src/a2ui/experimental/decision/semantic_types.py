@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 from .models import SemanticType
 
 _CAMEL_SPLIT_RE = re.compile(r"([a-z0-9])([A-Z])|([A-Z])([A-Z][a-z])")
+_LETTER_DIGIT_SPLIT_RE = re.compile(r"([A-Za-z])([0-9])|([0-9])([A-Za-z])")
 _KEY_SEP_RE = re.compile(r"[\s_\-/~.:]+")
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+$")
@@ -625,6 +626,9 @@ def _split_key_tokens(key: str) -> tuple[str, ...]:
         return ()
     spaced = _CAMEL_SPLIT_RE.sub(
         lambda m: f"{m.group(1) or m.group(3)} {m.group(2) or m.group(4)}", key
+    )
+    spaced = _LETTER_DIGIT_SPLIT_RE.sub(
+        lambda m: f"{m.group(1) or m.group(3)} {m.group(2) or m.group(4)}", spaced
     )
     parts = [part.lower() for part in _KEY_SEP_RE.split(spaced) if part]
     return tuple(parts)
