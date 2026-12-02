@@ -228,6 +228,29 @@ def _serialize_answer_record(
     }
 
 
+def _build_wire_request_preview(
+    *,
+    backend_kind: str,
+    model_id: str,
+    wire_format: str,
+    calls: Sequence[RecordedBatchCall],
+) -> dict[str, Any]:
+    """Reconstructs a JSON-serializable wire request summary from recorded batches."""
+    return {
+        "backendKind": backend_kind,
+        "wireFormat": wire_format,
+        "model": model_id,
+        "batches": [
+            {
+                "state": call.batch.state,
+                "questionCount": len(call.batch.questions),
+                "questions": [_serialize_question(q) for q in call.batch.questions],
+            }
+            for call in calls
+        ],
+    }
+
+
 def _build_decision_stages(
     outcome: RenderOutcome,
     calls: Sequence[RecordedBatchCall],
@@ -254,6 +277,7 @@ def _build_decision_stages(
             for q in questions
             if q.id in answer_by_id
         ]
+    wire_format = _wire_format_for_backend(backend_kind)
     layout_plan_dict = (
         _serialize_layout_plan(
             outcome.layout_plan,
@@ -269,7 +293,7 @@ def _build_decision_stages(
         "backendKind": backend_kind,
         "modelId": model_id,
         "endpointUrl": endpoint_url,
-        "wireFormat": _wire_format_for_backend(backend_kind),
+        "wireFormat": wire_format,
         "decisionCalls": len(calls),
         "cacheHit": outcome.cache_hit,
         "shapeSignature": outcome.shape_signature,
@@ -278,7 +302,16 @@ def _build_decision_stages(
         "questions": [
             _serialize_question(q, pruned=q.id in pruned_ids) for q in questions
         ],
-        "wireRequest": None,
+        "wireRequest": (
+            _build_wire_request_preview(
+                backend_kind=backend_kind,
+                model_id=model_id,
+                wire_format=wire_format,
+                calls=calls,
+            )
+            if calls
+            else None
+        ),
     }
     decision_output = {
         "stage": outcome.stage,
@@ -338,6 +371,15 @@ def build_candidate_trace(
         )
     )
     msg_list = [dict(m) for m in outcome.messages]
+    llm_stage2 = (
+        {
+            "promptPreview": outcome.llm_prompt_preview,
+            "rawReply": outcome.llm_raw_reply,
+            "retries": outcome.llm_retries,
+        }
+        if outcome.llm_prompt_preview is not None
+        else None
+    )
     return {
         "mode": outcome.mode.value,
         "surfaceId": outcome.surface_id,
@@ -356,7 +398,7 @@ def build_candidate_trace(
         },
         "decisionInput": decision_input,
         "decisionOutput": decision_output,
-        "llmStage2": None,
+        "llmStage2": llm_stage2,
         "wireOutput": {
             "surfaceId": outcome.surface_id,
             "operation": outcome.operation,

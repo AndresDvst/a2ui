@@ -511,9 +511,14 @@ export class PlaygroundInspector extends LitElement {
    * @param key Identifier of the copy button that triggered the action.
    * @param text Payload string to write to the clipboard.
    */
-  #copyText(key: string, text: string): void {
-    void navigator.clipboard?.writeText(text);
-    this._copiedKey = key;
+  async #copyText(key: string, text: string): Promise<void> {
+    if (!navigator.clipboard?.writeText) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      this._copiedKey = key;
+    } catch {
+      // Ignore clipboard permission errors without showing false 'Copied' state.
+    }
   }
 
   /**
@@ -894,33 +899,41 @@ export class PlaygroundInspector extends LitElement {
       return this.#renderStageCard(2, '2. Decision Input', badges, fallbackBody);
     }
 
+    const hasWireRequest = input.wireRequest !== null;
+    const activeView = hasWireRequest ? this._stage2View : 'structured';
     const copyContent =
-      this._stage2View === 'raw' ? JSON.stringify(input.wireRequest, null, 2) : input.contextJson;
+      activeView === 'raw' ? JSON.stringify(input.wireRequest, null, 2) : input.contextJson;
 
     const body = html`
       <div class="stage-toolbar">
-        <div class="segmented-group" role="tablist" aria-label="Stage 2 view toggle">
-          <button
-            type="button"
-            class="segmented-btn ${this._stage2View === 'structured' ? 'active' : ''}"
-            data-stage2-view="structured"
-            @click=${() => {
-              this._stage2View = 'structured';
-            }}
-          >
-            Structured
-          </button>
-          <button
-            type="button"
-            class="segmented-btn ${this._stage2View === 'raw' ? 'active' : ''}"
-            data-stage2-view="raw"
-            @click=${() => {
-              this._stage2View = 'raw';
-            }}
-          >
-            Raw Wire JSON
-          </button>
-        </div>
+        ${hasWireRequest
+          ? html`<div class="segmented-group" role="tablist" aria-label="Stage 2 view toggle">
+              <button
+                type="button"
+                role="tab"
+                aria-selected=${activeView === 'structured' ? 'true' : 'false'}
+                class="segmented-btn ${activeView === 'structured' ? 'active' : ''}"
+                data-stage2-view="structured"
+                @click=${() => {
+                  this._stage2View = 'structured';
+                }}
+              >
+                Structured
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected=${activeView === 'raw' ? 'true' : 'false'}
+                class="segmented-btn ${activeView === 'raw' ? 'active' : ''}"
+                data-stage2-view="raw"
+                @click=${() => {
+                  this._stage2View = 'raw';
+                }}
+              >
+                Raw Wire JSON
+              </button>
+            </div>`
+          : nothing}
         ${this.#renderCopyButton('stage2', copyContent)}
       </div>
       ${input.cacheHit
@@ -928,7 +941,7 @@ export class PlaygroundInspector extends LitElement {
             <span class="pill cache-hit">PlanCache Hit · 0 HTTP calls</span>
           </div>`
         : nothing}
-      ${this._stage2View === 'structured'
+      ${activeView === 'structured'
         ? this.#renderStage2Structured(input)
         : html`<pre class="code-block raw-wire-json" data-testid="stage2-raw-json">
 ${JSON.stringify(input.wireRequest, null, 2)}</pre
@@ -1064,7 +1077,9 @@ ${JSON.stringify(input.wireRequest, null, 2)}</pre
         ? this.#renderStage3DecisionOutput(output, cacheHit)
         : llmStage2
           ? this.#renderLlmStage2(llmStage2)
-          : nothing}
+          : html`<div data-testid="stage3-empty">
+              No decision output or LLM trace recorded for this rendering mode.
+            </div>`}
     `;
     return this.#renderStageCard(3, '3. Decision Output & Plan', badges, body, hasError);
   }
@@ -1087,6 +1102,8 @@ ${JSON.stringify(input.wireRequest, null, 2)}</pre
         <div class="segmented-group" role="tablist" aria-label="Stage 3 view toggle">
           <button
             type="button"
+            role="tab"
+            aria-selected=${this._stage3View === 'structured' ? 'true' : 'false'}
             class="segmented-btn ${this._stage3View === 'structured' ? 'active' : ''}"
             data-stage3-view="structured"
             @click=${() => {
@@ -1097,6 +1114,8 @@ ${JSON.stringify(input.wireRequest, null, 2)}</pre
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected=${this._stage3View === 'raw' ? 'true' : 'false'}
             class="segmented-btn ${this._stage3View === 'raw' ? 'active' : ''}"
             data-stage3-view="raw"
             @click=${() => {
@@ -1289,6 +1308,8 @@ ${JSON.stringify(output.rawAnswers, null, 2)}</pre
         <div class="segmented-group" role="tablist" aria-label="Stage 4 view toggle">
           <button
             type="button"
+            role="tab"
+            aria-selected=${this._stage4View === 'json' ? 'true' : 'false'}
             class="segmented-btn ${this._stage4View === 'json' ? 'active' : ''}"
             data-stage4-view="json"
             @click=${() => {
@@ -1299,6 +1320,8 @@ ${JSON.stringify(output.rawAnswers, null, 2)}</pre
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected=${this._stage4View === 'express' ? 'true' : 'false'}
             class="segmented-btn ${this._stage4View === 'express' ? 'active' : ''}"
             data-stage4-view="express"
             @click=${() => {
