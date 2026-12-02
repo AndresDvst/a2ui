@@ -115,7 +115,7 @@ def _score_boolean_offline(state_low: str, question: DecisionQuestion) -> float:
         )
         return 0.91 if has_record else 0.10
     if question.id.startswith("gate:"):
-        target = question.id.rsplit(":", 1)[-1].lower()
+        target = f"{question.id} {question.prompt}".lower()
         if "rollback" in target:
             return (
                 0.90 if ("degraded" in state_low or "critical" in state_low) else 0.12

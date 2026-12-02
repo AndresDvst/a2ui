@@ -42,9 +42,10 @@ from surfaces import EXPRESS_TEMPLATES, RPC_PREDICATE_CATALOG_ID
 class _FakeLlmCaller:
     """Deterministic `LlmCaller` for testing express/direct/compare baselines."""
 
-    def __init__(self, reply: str) -> None:
+    def __init__(self, reply: str | dict[str, str]) -> None:
         self._reply = reply
         self.calls: int = 0
+        self.instruction_keys: list[str] = []
 
     async def __call__(
         self,
@@ -54,10 +55,16 @@ class _FakeLlmCaller:
         user_text: str,
         session_id: str | None,
     ) -> LlmTurn:
-        del instruction_key, instruction, user_text, session_id
+        del instruction, user_text, session_id
         self.calls += 1
+        self.instruction_keys.append(instruction_key)
+        if isinstance(self._reply, dict):
+            mode_prefix = instruction_key.split(":", 1)[0]
+            text = self._reply.get(mode_prefix, next(iter(self._reply.values())))
+        else:
+            text = self._reply
         return LlmTurn(
-            text=self._reply,
+            text=text,
             prompt_tokens=100,
             output_tokens=40,
             latency_ms=12.0,
@@ -398,10 +405,51 @@ async def test_executor_handles_call_agent_function_and_ignores_use_streaming() 
 
 @pytest.mark.asyncio
 async def test_compare_runs_cascade_express_and_direct() -> None:
-    fake_llm = _FakeLlmCaller(
-        '[{"version": "v1.0", "createSurface": {"surfaceId": "s", "catalogId":'
-        ' "https://a2ui.org/specification/v1_0/basic_catalog.json"}}]'
+    from a2ui.core.basic_catalog import BasicCatalog
+    from a2ui.inference_formats.direct_json import DirectJsonFormat
+    from a2ui.inference_formats.express import ExpressFormat
+    from a2ui.parser import RawA2uiPart, RawResponsePart
+
+    cat = BasicCatalog("v1.0")
+    direct_json = json.dumps([
+        {
+            "version": "1.0",
+            "createSurface": {
+                "surfaceId": "turn-1-direct",
+                "catalogId": cat.catalog_id,
+            },
+        },
+        {
+            "version": "1.0",
+            "updateComponents": {
+                "surfaceId": "turn-1-direct",
+                "components": [{
+                    "id": "root",
+                    "component": "Text",
+                    "text": "Host metrics",
+                }],
+            },
+        },
+    ])
+    wrapped_direct = (
+        DirectJsonFormat([cat])
+        .create_parser()
+        .wrap([RawResponsePart(part=RawA2uiPart(a2ui_raw=direct_json), is_final=True)])
     )
+    wrapped_express = (
+        ExpressFormat([cat])
+        .create_parser()
+        .wrap([
+            RawResponsePart(
+                part=RawA2uiPart(a2ui_raw='root = Text(text="Host metrics")'),
+                is_final=True,
+            )
+        ])
+    )
+    fake_llm = _FakeLlmCaller({
+        "express": wrapped_express,
+        "direct": wrapped_direct,
+    })
     agent = _make_agent(llm=fake_llm)
     await agent.handle_text_turn("/compare", context_id="ctx-cmp", include_trace=True)
     res = await agent.handle_text_turn(
@@ -409,8 +457,13 @@ async def test_compare_runs_cascade_express_and_direct() -> None:
     )
     assert res.trace is not None
     assert res.trace["compare"] is True
-    modes = [c["mode"] for c in res.trace["candidates"]]
+    candidates = res.trace["candidates"]
+    modes = [c["mode"] for c in candidates]
     assert modes == ["cascade", "express", "direct"]
+    assert all(c["ok"] for c in candidates), candidates
+    assert candidates[0]["decisionInput"]["wireRequest"] is not None
+    assert candidates[1]["llmStage2"] is not None
+    assert candidates[2]["llmStage2"] is not None
 
 
 def test_all_express_templates_compile_cleanly() -> None:
@@ -557,9 +610,19 @@ async def test_gated_mode_pasted_json_uses_neutral_intent() -> None:
         include_trace=True,
     )
     assert res.trace is not None
-    context_json = res.trace["candidates"][0]["decisionInput"]["contextJson"]
+    candidate = res.trace["candidates"][0]
+    context_json = candidate["decisionInput"]["contextJson"]
     assert "Intent: Render payload" in context_json
     assert "requiring detailed metrics and rollback" not in context_json
+    records = {r["questionId"]: r for r in candidate["decisionOutput"]["records"]}
+    gate_fails = [
+        qid
+        for qid, rec in records.items()
+        if qid.startswith("gate:") and rec["outcome"] == "fail"
+    ]
+    assert (
+        gate_fails
+    ), f"Expected offline gate pruning on healthy payload, got {records}"
 
 
 @pytest.mark.asyncio
@@ -665,3 +728,289 @@ async def test_moved_http_adapters_callable_conversation_sanitization_and_step0(
         )
         with pytest.raises(DecisionModelError, match="no candidate logprobs"):
             await step0(DecisionBatch(state="hi", questions=(q,)))
+
+
+@pytest.mark.asyncio
+async def test_finite_margins_sanitized_endpoints_and_env_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import math
+    import httpx
+    from a2ui.experimental.decision import Calibration, DecisionModelError
+    from adapters import (
+        JevDecisionAdapter,
+        StepZeroLogprobAdapter,
+        _MAX_LOGIT_MARGIN,
+        _apply_calibration,
+        _probability_margin,
+        _single_candidate_answer,
+        create_playground_model,
+    )
+
+    assert _probability_margin({"only": 1.0}) == _MAX_LOGIT_MARGIN
+    assert _probability_margin({"a": 1.0, "b": 0.0}) == _MAX_LOGIT_MARGIN
+    single_q = DecisionQuestion(
+        id="q-single",
+        kind=QuestionKind.CHOICE,
+        prompt="Only choice",
+        options=("only",),
+    )
+    single_ans = _single_candidate_answer(single_q)
+    assert single_ans.distribution.top_logit_margin == _MAX_LOGIT_MARGIN
+    scaled = _apply_calibration(single_q, single_ans, Calibration(temperature=0.05))
+    assert scaled.distribution.top_logit_margin is not None
+    assert math.isfinite(scaled.distribution.top_logit_margin)
+    assert scaled.distribution.top_logit_margin <= _MAX_LOGIT_MARGIN
+
+    jev = JevDecisionAdapter(
+        "https://user:secret@example.invalid/v1/systemone?key=SECRET",
+        auth="k",
+    )
+    step0 = StepZeroLogprobAdapter(
+        "https://user:secret@example.invalid/v1/completions?token=SECRET",
+        model="m",
+    )
+    assert "secret" not in jev.endpoint_url
+    assert "SECRET" not in jev.endpoint_url
+    assert "secret" not in step0.endpoint_url
+    assert "SECRET" not in step0.endpoint_url
+
+    monkeypatch.setenv("A2UI_DECISION_BACKEND", "gemini")
+    monkeypatch.setenv("A2UI_DECISION_URL", "https://gemini.invalid/v1beta/decisions")
+    monkeypatch.setenv("A2UI_DECISION_MODEL", "gemini-custom")
+    monkeypatch.setenv("A2UI_DECISION_AUTH", "gemini-secret-key")
+    monkeypatch.setenv("JEV_API_KEY", "jev-vendor-key")
+    switched_jev = create_playground_model("jev")
+    assert isinstance(switched_jev, JevDecisionAdapter)
+    assert switched_jev.endpoint_url != "https://gemini.invalid/v1beta/decisions"
+    assert switched_jev.model_id != "gemini-custom"
+    assert switched_jev._auth != "gemini-secret-key"
+
+    # StepZeroLogprobAdapter auth timeout, sanitized error, and shared batch client.
+    async def hanging_auth() -> str:
+        await asyncio.sleep(5)
+        return "never"
+
+    step0_timeout = StepZeroLogprobAdapter(
+        "https://example.invalid/v1/completions",
+        model="m",
+        auth=hanging_auth,
+        timeout_seconds=0.05,
+    )
+    q_yesno = DecisionQuestion(
+        id="q1",
+        kind=QuestionKind.CHOICE,
+        prompt="Pick",
+        options=("a", "b"),
+    )
+    with pytest.raises(DecisionModelError, match="timed out resolving auth token"):
+        await step0_timeout(DecisionBatch(state="s", questions=(q_yesno,)))
+
+    created_clients: list[int] = []
+    real_async_client = httpx.AsyncClient
+    mock_transport = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200,
+            json={
+                "choices": [{"logprobs": {"top_logprobs": [{"A": -0.1, "B": -1.2}]}}]
+            },
+        )
+    )
+
+    def _counting_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        created_clients.append(1)
+        kwargs.setdefault("transport", mock_transport)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _counting_client)
+    step0_shared = StepZeroLogprobAdapter(
+        "https://example.invalid/v1/completions", model="m"
+    )
+    q2 = DecisionQuestion(
+        id="q2", kind=QuestionKind.CHOICE, prompt="Pick 2", options=("a", "b")
+    )
+    answers = await step0_shared(DecisionBatch(state="s", questions=(q_yesno, q2)))
+    assert len(answers) == 2
+    assert len(created_clients) == 1
+
+
+@pytest.mark.asyncio
+async def test_client_actions_pasted_action_json_and_malformed_rpc() -> None:
+    agent = _make_agent()
+    executor = PlaygroundAgentExecutor(agent)
+    await agent.handle_text_turn("/mode rpc", context_id="ctx-act")
+
+    # Pasted JSON containing an arbitrary `"action"` field must go through binder, not button action.
+    res_paste = await agent.handle_text_turn(
+        "",
+        context_id="ctx-act",
+        pasted_payload={"action": "deploy", "api_key": "SECRET_TOKEN_999"},
+        include_trace=True,
+    )
+    assert res_paste.trace is not None
+    assert res_paste.trace["stage1"]["source"] == "pasted_json"
+
+    # Real userAction event emits status card without resetting active surfaces or calling /form bug.
+    class _Queue:
+
+        def __init__(self) -> None:
+            self.events: list[Any] = []
+
+        async def enqueue_event(self, evt: Any) -> None:
+            self.events.append(evt)
+
+    msg = Message(
+        message_id="m-action",
+        context_id="ctx-act-btn",
+        task_id="t-action",
+        role=Role.user,
+        parts=[
+            Part(
+                root=DataPart(
+                    data={
+                        "userAction": {
+                            "name": "submit_bug",
+                            "context": {"apiKey": "SECRET"},
+                        }
+                    }
+                )
+            ),
+        ],
+    )
+    ctx = RequestContext(request=MessageSendParams(message=msg))
+    queue = _Queue()
+    await executor.execute(ctx, queue)  # type: ignore[arg-type]
+    status_msgs = [e.status.message for e in queue.events if getattr(e, "status", None)]
+    assert status_msgs
+    data_parts = [
+        p.root.data for p in status_msgs[-1].parts if isinstance(p.root, DataPart)
+    ]
+    created_surfaces = [
+        d["createSurface"]["surfaceId"] for d in data_parts if "createSurface" in d
+    ]
+    assert any(sid.endswith("-status") for sid in created_surfaces)
+    assert "main" not in created_surfaces
+
+    # Malformed callAgentFunction yields INVALID_ARGUMENTS response instead of crashing.
+    bad_rpc = {
+        "callAgentFunction": {
+            "functionCallId": "bad-call-1",
+            "surfaceId": "main",
+            "callFunction": {"@call": "is_specific_bug_report", "args": {}},
+        }
+    }
+    res_rpc = await agent.handle_rpc_messages(
+        [{
+            "callAgentFunction": {**bad_rpc["callAgentFunction"], "token": "TOP_SECRET"}
+        }],
+        context_id="ctx-rpc-err",
+        include_trace=True,
+    )
+    assert res_rpc.messages
+    err_resp = res_rpc.messages[0]["agentFunctionResponse"]["error"]
+    assert err_resp["code"] == "INVALID_ARGUMENTS"
+    assert res_rpc.trace is not None
+    assert "TOP_SECRET" not in json.dumps(res_rpc.trace["stage1"]["block"]["payload"])
+
+
+@pytest.mark.asyncio
+async def test_session_backend_isolation_catalog_cache_key_and_prose_vertex(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+    from a2ui.core.basic_catalog import BasicCatalog
+
+    agent = _make_agent()
+    monkeypatch.setenv("A2UI_DECISION_URL", "https://jev.invalid/v1/systemone")
+    monkeypatch.setenv("A2UI_DECISION_AUTH", "jev-key")
+    await agent.handle_text_turn(
+        "/backend jev", context_id="ctx-s1", include_trace=True
+    )
+    res_s2 = await agent.handle_text_turn(
+        "/help", context_id="ctx-s2", include_trace=True
+    )
+    assert res_s2.trace is not None
+    assert (
+        res_s2.trace["candidates"][0]["decisionInput"]["backendKind"]
+        if res_s2.trace["candidates"][0].get("decisionInput")
+        else True
+    )
+    assert agent._renderers.backend_info("ctx-s1")[0] == "jev"
+    assert agent._renderers.backend_info("ctx-s2")[0] == "mock"
+
+    # Distinct equal-sized component subsets must produce distinct instruction_key hashes.
+    fake_llm = _FakeLlmCaller('root = Text(text="ok")')
+    renderers = PlaygroundRenderers(llm=fake_llm)
+    full_cat = BasicCatalog("v1.0")
+    names = sorted(full_cat.components)
+    cat_a = full_cat.copy_with(components=[full_cat.components[n] for n in names[:3]])
+    cat_b = full_cat.copy_with(components=[full_cat.components[n] for n in names[3:6]])
+    await renderers._run_format_llm(
+        "p1",
+        mode=RenderMode.EXPRESS,
+        catalogs=[cat_a],
+        surface_id="s1",
+        session_id="s",
+        stage="archetype",
+        confidence=1.0,
+        extra_summary="",
+        start=0.0,
+    )
+    await renderers._run_format_llm(
+        "p2",
+        mode=RenderMode.EXPRESS,
+        catalogs=[cat_b],
+        surface_id="s2",
+        session_id="s",
+        stage="archetype",
+        confidence=1.0,
+        extra_summary="",
+        start=0.0,
+    )
+    assert len(fake_llm.instruction_keys) == 2
+    assert fake_llm.instruction_keys[0] != fake_llm.instruction_keys[1]
+
+    # Vertex AI prose extractor reuses one genai.Client and honors GOOGLE_GENAI_USE_VERTEXAI=TRUE.
+    constructed: list[dict[str, Any]] = []
+    closed_count = 0
+
+    class FakeAio:
+
+        async def aclose(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+        class models:  # noqa: N801
+
+            @staticmethod
+            async def generate_content(**_: Any) -> Any:
+                return types.SimpleNamespace(text="{}")
+
+    class FakeClient:
+
+        def __init__(self, **kwargs: Any) -> None:
+            constructed.append(kwargs)
+            self.aio = FakeAio()
+
+    fake_google = types.ModuleType("google")
+    fake_genai = types.ModuleType("google.genai")
+    fake_genai.Client = FakeClient  # type: ignore[attr-defined]
+    fake_types = types.ModuleType("google.genai.types")
+    fake_types.GenerateContentConfig = lambda **kw: kw  # type: ignore[attr-defined]
+    fake_types.ThinkingConfig = lambda **kw: kw  # type: ignore[attr-defined]
+    fake_google.genai = fake_genai  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+    monkeypatch.setitem(sys.modules, "google.genai.types", fake_types)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "TRUE")
+
+    _, grounded1 = renderers._build_prose_extractor(backend_kind="jev")
+    _, grounded2 = renderers._build_prose_extractor(backend_kind="jev")
+    assert grounded1 is True and grounded2 is True
+    assert constructed == [{"vertexai": True}]
+    await renderers.aclose()
+    assert closed_count == 1

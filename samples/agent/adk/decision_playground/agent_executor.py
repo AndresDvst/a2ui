@@ -44,10 +44,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _is_client_action(data: Mapping[str, Any]) -> bool:
+    """Returns whether `data` is a v0.9 `userAction` or versioned v1.0 `action`."""
+    return "userAction" in data or ("version" in data and "action" in data)
+
+
 def _handle_data_part(
     data: Any,
     rpc_messages: list[dict[str, Any]],
     texts: list[str],
+    client_actions: list[Any] | None = None,
 ) -> Any:
     """Classifies one `DataPart.data` payload; returns pasted payload or `None`."""
     if not isinstance(data, Mapping):
@@ -57,11 +63,35 @@ def _handle_data_part(
     if "callAgentFunction" in data:
         rpc_messages.append(dict(data))
         return None
-    if "userAction" in data or "action" in data:
-        action = data.get("userAction") or data.get("action")
-        texts.append(f"Action triggered: {json.dumps(action)}")
+    if _is_client_action(data):
+        action = data["userAction"] if "userAction" in data else data["action"]
+        if client_actions is not None:
+            client_actions.append(action)
+        else:
+            texts.append(f"Action triggered: {json.dumps(action)}")
         return None
     return data
+
+
+def _extract_incoming_request(
+    parts: list[Any],
+) -> tuple[list[dict[str, Any]], list[Any], str, Any]:
+    """Splits A2A parts into `(rpc_messages, client_actions, text_query, pasted_payload)`."""
+    rpc_messages: list[dict[str, Any]] = []
+    client_actions: list[Any] = []
+    texts: list[str] = []
+    pasted_payload: Any = None
+    for part in parts:
+        root = getattr(part, "root", part)
+        if isinstance(root, TextPart) and root.text.strip():
+            texts.append(root.text.strip())
+        elif isinstance(root, DataPart):
+            candidate = _handle_data_part(
+                root.data, rpc_messages, texts, client_actions
+            )
+            if candidate is not None:
+                pasted_payload = candidate
+    return rpc_messages, client_actions, "\n".join(texts).strip(), pasted_payload
 
 
 def _extract_incoming_parts(
@@ -117,12 +147,20 @@ class PlaygroundAgentExecutor(AgentExecutor):
         updater = TaskUpdater(event_queue, task.id, task.context_id)
 
         parts = list(context.message.parts) if context.message else []
-        rpc_messages, text_query, pasted_payload = _extract_incoming_parts(parts)
+        rpc_messages, client_actions, text_query, pasted_payload = (
+            _extract_incoming_request(parts)
+        )
         include_trace = _inspector_requested(context)
 
         if rpc_messages:
             result = await self._agent.handle_rpc_messages(
                 rpc_messages,
+                context_id=task.context_id,
+                include_trace=include_trace,
+            )
+        elif client_actions:
+            result = self._agent.handle_client_action(
+                client_actions[-1],
                 context_id=task.context_id,
                 include_trace=include_trace,
             )

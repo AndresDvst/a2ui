@@ -16,14 +16,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 import asyncio
+from collections.abc import Mapping, Sequence
+import hashlib
 import json
 import os
 import time
 from typing import Any
 
-from a2ui.core import Catalog, CatalogApi
+from a2ui.core import A2uiValidationError, Catalog, CatalogApi
 from a2ui.core.basic_catalog import BasicCatalog
 from a2ui.experimental.decision import (
     ActionSpec,
@@ -242,11 +243,34 @@ class PlaygroundRenderers:
         self._backend: DecisionModel = (
             backend if backend is not None else _create_playground_backend(backend_kind)
         )
+        self._session_backends: dict[str, DecisionModel] = {}
+        self._retired_backends: list[DecisionModel] = []
+        self._prose_genai_client: Any = None
+        self._prose_genai_key: tuple[bool, str | None] | None = None
         self._llm = llm
         self._rate_limiter = (
             rate_limiter
             if rate_limiter is not None
             else SessionRateLimiter(max_calls=20, window_seconds=60.0)
+        )
+
+    def _backend_for(self, session_id: str | None = None) -> DecisionModel:
+        """Returns the active `DecisionModel` for `session_id`, or the default."""
+        if session_id is not None:
+            session_backend = self._session_backends.get(session_id)
+            if session_backend is not None:
+                return session_backend
+        return self._backend
+
+    def backend_info(
+        self, session_id: str | None = None
+    ) -> tuple[str, str, str | None]:
+        """Returns `(backend_kind, model_id, endpoint_url)` for `session_id`."""
+        backend = self._backend_for(session_id)
+        return (
+            str(getattr(backend, "backend_kind", "custom")),
+            str(getattr(backend, "model_id", "custom")),
+            getattr(backend, "endpoint_url", None),
         )
 
     @property
@@ -261,22 +285,71 @@ class PlaygroundRenderers:
     def endpoint_url(self) -> str | None:
         return getattr(self._backend, "endpoint_url", None)
 
-    async def set_backend(self, kind: str) -> None:
-        """Switches to `kind`, keeping the prior backend intact if creation fails."""
-        new_backend = _create_playground_backend(kind)
-        old_backend = self._backend
-        self._backend = new_backend
-        close_fn = getattr(old_backend, "aclose", None)
+    def _is_backend_referenced(self, candidate: DecisionModel) -> bool:
+        return candidate is self._backend or any(
+            active is candidate for active in self._session_backends.values()
+        )
+
+    def release_session(self, session_id: str) -> None:
+        """Detaches any session-scoped backend when a session is evicted."""
+        old_backend = self._session_backends.pop(session_id, None)
+        if old_backend is not None and not self._is_backend_referenced(old_backend):
+            self._retired_backends.append(old_backend)
+
+    async def _close_backend(self, backend: DecisionModel) -> None:
+        close_fn = getattr(backend, "aclose", None)
         if callable(close_fn):
             await close_fn()
+
+    async def _close_prose_client(self) -> None:
+        client = self._prose_genai_client
+        self._prose_genai_client = None
+        self._prose_genai_key = None
+        if client is None:
+            return
+        aio = getattr(client, "aio", None)
+        aio_close = getattr(aio, "aclose", None) if aio is not None else None
+        if callable(aio_close):
+            await aio_close()
+            return
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    async def set_backend(self, kind: str, *, session_id: str | None = None) -> None:
+        """Switches to `kind`, keeping the prior backend intact if creation fails.
+
+        When `session_id` is provided, only that session's backend is updated so
+        other concurrent sessions remain unaffected.
+        """
+        new_backend = _create_playground_backend(kind)
+        if session_id is None:
+            old_backend: DecisionModel | None = self._backend
+            self._backend = new_backend
+        else:
+            old_backend = self._session_backends.get(session_id)
+            self._session_backends[session_id] = new_backend
+        if old_backend is not None and not self._is_backend_referenced(old_backend):
+            await self._close_backend(old_backend)
 
     async def aclose(self) -> None:
-        close_fn = getattr(self._backend, "aclose", None)
-        if callable(close_fn):
-            await close_fn()
+        seen: set[int] = set()
+        candidates = [
+            self._backend,
+            *self._session_backends.values(),
+            *self._retired_backends,
+        ]
+        self._session_backends.clear()
+        self._retired_backends.clear()
+        for backend in candidates:
+            if id(backend) in seen:
+                continue
+            seen.add(id(backend))
+            await self._close_backend(backend)
+        await self._close_prose_client()
 
-    def _recorder(self) -> RecordingDecisionBackend:
-        return RecordingDecisionBackend(self._backend)
+    def _recorder(self, session_id: str | None = None) -> RecordingDecisionBackend:
+        return RecordingDecisionBackend(self._backend_for(session_id))
 
     async def run_cascade(
         self,
@@ -289,7 +362,7 @@ class PlaygroundRenderers:
     ) -> tuple[RenderOutcome, list[RecordedBatchCall]]:
         """Executes Track 2A (`DecisionCascadeRouter`) plus downstream synthesis."""
         start = time.perf_counter()
-        rec = self._recorder()
+        rec = self._recorder(session_id)
         router = DecisionCascadeRouter(rec, templates=EXPRESS_TEMPLATES)
         try:
             decision = await router.route(
@@ -411,10 +484,11 @@ class PlaygroundRenderers:
         tool_output: Any,
         actions: Sequence[ActionSpec] = (),
         surface_id: str = "main",
+        session_id: str | None = None,
     ) -> tuple[RenderOutcome, list[RecordedBatchCall]]:
         """Executes Track 2B (`ToolPointerBinder`) with 0 LLM calls."""
         start = time.perf_counter()
-        rec = self._recorder()
+        rec = self._recorder(session_id)
         binder = ToolPointerBinder(
             rec,
             transport_catalogs=[self._catalog],
@@ -493,10 +567,11 @@ class PlaygroundRenderers:
         intent: str,
         payload: Any,
         surface_id: str = "main",
+        session_id: str | None = None,
     ) -> tuple[RenderOutcome, list[RecordedBatchCall]]:
         """Executes Idea 2 (`GatedTemplateEvaluator`) with 0 LLM calls."""
         start = time.perf_counter()
-        rec = self._recorder()
+        rec = self._recorder(session_id)
         evaluator = GatedTemplateEvaluator(
             rec,
             transport_catalogs=[self._catalog],
@@ -570,25 +645,55 @@ class PlaygroundRenderers:
             rec.calls,
         )
 
-    def _build_prose_extractor(
-        self, mock_values: Mapping[str, Any] | None = None
-    ) -> tuple[FieldExtractor, bool]:
-        """Builds a live Gemini Flash-Lite extractor or offline mock extractor."""
-        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-        if self.backend_kind == "mock" or not api_key:
-            return DeterministicMockExtractor(mock_values or {}), False
+    def _get_prose_genai_client(
+        self, *, use_vertexai: bool, api_key: str | None
+    ) -> Any:
+        """Lazily caches a `genai.Client` matching the current credential mode."""
+        key = (use_vertexai, None if use_vertexai else api_key)
+        if self._prose_genai_client is not None and self._prose_genai_key == key:
+            return self._prose_genai_client
 
         from google import genai
+
+        old_client = self._prose_genai_client
+        if old_client is not None:
+            close_fn = getattr(old_client, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+        client = (
+            genai.Client(vertexai=True)
+            if use_vertexai
+            else genai.Client(api_key=api_key)
+        )
+        self._prose_genai_client = client
+        self._prose_genai_key = key
+        return client
+
+    def _build_prose_extractor(
+        self,
+        mock_values: Mapping[str, Any] | None = None,
+        *,
+        backend_kind: str | None = None,
+    ) -> tuple[FieldExtractor, bool]:
+        """Builds a live Gemini Flash-Lite extractor or offline mock extractor."""
+        active_kind = backend_kind if backend_kind is not None else self.backend_kind
+        use_vertexai = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI") == "TRUE"
+        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if active_kind == "mock" or (not use_vertexai and not api_key):
+            return DeterministicMockExtractor(mock_values or {}), False
+
         from google.genai import types as genai_types
 
-        client = genai.Client(api_key=api_key)
+        client = self._get_prose_genai_client(
+            use_vertexai=use_vertexai, api_key=api_key
+        )
         model_name = os.environ.get("PROSE_EXTRACTOR_MODEL", "gemini-2.5-flash-lite")
 
         async def _call_flash(
             prompt: str, schema: dict[str, Any], timeout: float | None
         ) -> Mapping[str, Any]:
-            coro = asyncio.to_thread(
-                client.models.generate_content,
+            coro = client.aio.models.generate_content(
                 model=model_name,
                 contents=prompt,
                 config=genai_types.GenerateContentConfig(
@@ -613,11 +718,14 @@ class PlaygroundRenderers:
         prose: str,
         mock_values: Mapping[str, Any] | None = None,
         surface_id: str = "main",
+        session_id: str | None = None,
     ) -> tuple[RenderOutcome, list[RecordedBatchCall]]:
         """Executes Idea 6 (`ProseSurfaceUpgrader`) over plain prose input."""
         start = time.perf_counter()
-        rec = self._recorder()
-        extractor, require_grounded = self._build_prose_extractor(mock_values)
+        rec = self._recorder(session_id)
+        extractor, require_grounded = self._build_prose_extractor(
+            mock_values, backend_kind=rec.backend_kind
+        )
         upgrader = ProseSurfaceUpgrader(
             rec,
             extractor,
@@ -651,6 +759,13 @@ class PlaygroundRenderers:
             summary = (
                 f"**Prose-only (abstained)**: {result.reason}\n\n> {prose.strip()}"
             )
+            if not require_grounded and mock_values is None:
+                summary += (
+                    "\n\nFree-text prose extraction requires a non-mock backend with"
+                    " `GEMINI_API_KEY`, `GOOGLE_API_KEY`, or"
+                    " `GOOGLE_GENAI_USE_VERTEXAI=TRUE`. Use `/prose <preset>` for"
+                    " offline demos."
+                )
             return (
                 RenderOutcome(
                     mode=RenderMode.PROSE,
@@ -690,7 +805,7 @@ class PlaygroundRenderers:
     ) -> tuple[RenderOutcome, list[RecordedBatchCall]]:
         """Executes Track 2C (`a2ui.experimental.decision.rpc`) for `callAgentFunction`."""
         start = time.perf_counter()
-        rec = self._recorder()
+        rec = self._recorder(session_id)
         fns = build_predicate_agent_functions(
             rec,
             RPC_PREDICATE_SPECS,
@@ -704,8 +819,30 @@ class PlaygroundRenderers:
         responses: list[dict[str, Any]] = []
         passed = True
         fallback_reason: str | None = None
+        last_error: str | None = None
         for msg in rpc_messages:
-            result = await processor.process_message(dict(msg))
+            try:
+                result = await processor.process_message(dict(msg))
+            except A2uiValidationError as exc:
+                passed = False
+                fallback_reason = "validation_error"
+                last_error = f"Malformed RPC call: {exc}"
+                call = msg.get("callAgentFunction")
+                call_id = (
+                    call.get("functionCallId") if isinstance(call, Mapping) else None
+                )
+                if isinstance(call_id, str) and call_id:
+                    responses.append({
+                        "version": "1.0",
+                        "agentFunctionResponse": {
+                            "functionCallId": call_id,
+                            "error": {
+                                "code": "INVALID_ARGUMENTS",
+                                "message": str(exc),
+                            },
+                        },
+                    })
+                continue
             for reply in result.replies:
                 dumped = reply.model_dump(by_alias=True, exclude_unset=True)
                 responses.append(dumped)
@@ -719,7 +856,8 @@ class PlaygroundRenderers:
                 mode=RenderMode.RPC,
                 surface_id="main",
                 messages=tuple(responses),
-                ok=True,
+                ok=True if responses or passed else False,
+                error=None if responses or passed else last_error,
                 stage="archetype" if passed else "abstain_fallback",
                 confidence=1.0 if passed else 0.0,
                 fallback_reason=fallback_reason,
@@ -776,6 +914,7 @@ class PlaygroundRenderers:
         extra_summary: str,
         start: float,
     ) -> RenderOutcome:
+        user_text = f"Render surface '{surface_id}' for: {prompt}"
         if self._llm is None:
             elapsed = (time.perf_counter() - start) * 1000.0
             note = (
@@ -791,6 +930,8 @@ class PlaygroundRenderers:
                 stage=stage,
                 confidence=confidence,
                 total_latency_ms=elapsed,
+                llm_prompt_preview=user_text[:600],
+                llm_raw_reply=note,
             )
 
         fmt: Any = (
@@ -799,11 +940,17 @@ class PlaygroundRenderers:
             else ExpressFormat(list(catalogs))
         )
         instruction = fmt.prompt_generator.generate()
+        prompt_preview = f"{user_text}\n\n{instruction[:600]}".strip()
+        instruction_digest = hashlib.sha256(instruction.encode("utf-8")).hexdigest()[
+            :12
+        ]
         try:
             turn = await self._llm(
-                instruction_key=f"{mode.value}:{len(catalogs[0].components)}",
+                instruction_key=(
+                    f"{mode.value}:{len(catalogs[0].components)}:{instruction_digest}"
+                ),
                 instruction=instruction,
-                user_text=f"Render surface '{surface_id}' for: {prompt}",
+                user_text=user_text,
                 session_id=session_id,
             )
         except Exception as exc:
@@ -818,8 +965,11 @@ class PlaygroundRenderers:
                 stage="abstain_fallback",
                 fallback_reason="llm_error",
                 total_latency_ms=elapsed,
+                llm_prompt_preview=prompt_preview,
+                llm_raw_reply=None,
             )
         elapsed = (time.perf_counter() - start) * 1000.0
+        raw_reply_preview = turn.text[:2000] if turn.text else None
         try:
             parts = fmt.create_parser().parse_response(turn.text)
             parsed = [
@@ -842,6 +992,8 @@ class PlaygroundRenderers:
                 prompt_tokens=turn.prompt_tokens,
                 output_tokens=turn.output_tokens,
                 total_latency_ms=elapsed,
+                llm_prompt_preview=prompt_preview,
+                llm_raw_reply=raw_reply_preview,
             )
         return RenderOutcome(
             mode=mode,
@@ -854,4 +1006,6 @@ class PlaygroundRenderers:
             output_tokens=turn.output_tokens,
             total_latency_ms=elapsed,
             decompiled_express=_decompile_express(catalogs, parsed),
+            llm_prompt_preview=prompt_preview,
+            llm_raw_reply=raw_reply_preview,
         )

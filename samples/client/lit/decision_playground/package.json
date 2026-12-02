@@ -35,7 +35,7 @@
       ]
     },
     "test:vite-compilation": {
-      "command": "vitest run --environment jsdom",
+      "command": "vitest run --environment jsdom --dir tests",
       "dependencies": [
         "build"
       ]
@@ -51,7 +51,8 @@
         "FORCE_COLOR": "1"
       },
       "dependencies": [
-        "../../../../typescript/renderers/lit:build:tsc"
+        "../../../../typescript/renderers/lit:build:tsc",
+        "../../../../typescript/renderers/markdown-it:build"
       ],
       "files": [
         "**/*.ts",

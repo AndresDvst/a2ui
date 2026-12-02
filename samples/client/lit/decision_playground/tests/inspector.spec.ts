@@ -214,6 +214,10 @@ describe('A2UIClient.sendTurn', () => {
   afterEach(() => {
     document.body.innerHTML = '';
     document.adoptedStyleSheets = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      value: undefined,
+      configurable: true,
+    });
     vi.restoreAllMocks();
   });
 
@@ -457,6 +461,33 @@ describe('A2UIClient.sendTurn', () => {
       expect(result.messages).toEqual([{createSurface: {surfaceId: 'main'}}]);
     }
   });
+
+  it('does not write back contextId when resetSession() runs mid-flight', async () => {
+    let resolveInFlight!: (val: unknown) => void;
+    const inFlightPromise = new Promise(resolve => {
+      resolveInFlight = resolve;
+    });
+    const sendMessageMock = vi.fn().mockReturnValueOnce(inFlightPromise);
+    vi.spyOn(A2AClient, 'fromCardUrl').mockResolvedValue({
+      sendMessage: sendMessageMock,
+    } as unknown as A2AClient);
+
+    const client = new A2UIClient('http://localhost:10010');
+    const turnPromise = client.sendTurn('hello', {v1_0: {}});
+    await new Promise(resolve => setTimeout(resolve, 0));
+    client.resetSession();
+    resolveInFlight({
+      result: {
+        kind: 'task',
+        id: 'task-stale',
+        contextId: 'ctx-abandoned',
+        status: {state: 'input-required', message: {parts: []}},
+      },
+    });
+    const result = await turnPromise;
+    expect(result.contextId).toBeNull();
+    expect(client.contextId).toBeNull();
+  });
 });
 
 describe('<playground-inspector>', () => {
@@ -467,6 +498,10 @@ describe('<playground-inspector>', () => {
   afterEach(() => {
     document.body.innerHTML = '';
     document.adoptedStyleSheets = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      value: undefined,
+      configurable: true,
+    });
     vi.restoreAllMocks();
   });
 
@@ -704,10 +739,17 @@ describe('<playground-inspector>', () => {
     expect(el._selectedMode).toBe('direct');
     expect(root.textContent).toContain('turn-1-direct');
 
-    // Clicking copy sets transient copied state
+    // Clicking copy sets transient copied state after clipboard write succeeds
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {writeText: writeTextMock},
+      configurable: true,
+    });
     const copyBtn = root.querySelector<HTMLButtonElement>('[data-copy-key="stage1"]')!;
     copyBtn.click();
+    await Promise.resolve();
     await el.updateComplete;
+    expect(writeTextMock).toHaveBeenCalledTimes(1);
     expect(copyBtn.textContent).toContain('Copied');
 
     // Advancing to a new turn or activeMode resets _selectedMode and _copiedKey (M4)
@@ -717,12 +759,46 @@ describe('<playground-inspector>', () => {
     expect(root.querySelector('[data-copy-key="stage1"]')?.textContent).toContain('Copy');
   });
 
+  it('sets role=tab and aria-selected on Stage 2/3/4 toggles and ignores rejected clipboard writes', async () => {
+    const trace = makeFixtureTrace();
+    trace.candidates[0].decisionInput!.wireRequest = {questions: []};
+    const el = await mountInspector(trace);
+    el._stageOpen = {1: true, 2: true, 3: true, 4: true};
+    await el.updateComplete;
+    const root = el.shadowRoot!;
+
+    for (const label of ['Stage 2 view toggle', 'Stage 3 view toggle', 'Stage 4 view toggle']) {
+      const group = root.querySelector(`[aria-label="${label}"]`);
+      expect(group).not.toBeNull();
+      const tabs = Array.from(group!.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      expect(tabs).toHaveLength(2);
+      expect(tabs.map(t => t.getAttribute('aria-selected'))).toEqual(['true', 'false']);
+    }
+
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {writeText: vi.fn().mockRejectedValue(new Error('Permission denied'))},
+      configurable: true,
+    });
+    const copyBtn = root.querySelector<HTMLButtonElement>('[data-copy-key="stage1"]')!;
+    copyBtn.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await el.updateComplete;
+    expect(copyBtn.textContent).toContain('Copy');
+    expect(copyBtn.textContent).not.toContain('Copied');
+  });
+
   it('dispatches toggle-inspector and reset-session events with bubbles and composed', async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: {writeText: writeTextMock},
+      configurable: true,
+    });
     const el = await mountInspector(makeFixtureTrace());
     const root = el.shadowRoot!;
 
     el._selectedMode = 'express';
     root.querySelector<HTMLButtonElement>('[data-copy-key="stage1"]')!.click();
+    await Promise.resolve();
     await el.updateComplete;
 
     const toggleSpy = vi.fn();

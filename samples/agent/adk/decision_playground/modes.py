@@ -131,3 +131,6 @@ class RenderOutcome:
     total_latency_ms: float = 0.0
     decompiled_express: str = ""
     extra_summary: str = ""
+    llm_prompt_preview: str | None = None
+    llm_raw_reply: str | None = None
+    llm_retries: int = 0

@@ -45,11 +45,12 @@ export class A2UIClient {
   #serverUrl: string;
   #client: A2AClient | null = null;
   #contextId: string | null = null;
+  #sessionEpoch = 0;
 
   /**
    * Creates an A2UI client bound to an A2A server base URL.
    *
-   * @param serverUrl Base URL of the A2A agent server (defaults to `http://localhost:10002` when empty).
+   * @param serverUrl Base URL of the A2A agent server (defaults to `http://localhost:10010` when empty).
    */
   constructor(serverUrl: string = '') {
     this.#serverUrl = serverUrl;
@@ -71,6 +72,7 @@ export class A2UIClient {
    * Clears the stored conversation `contextId` so the next turn starts a fresh session.
    */
   resetSession(): void {
+    this.#sessionEpoch += 1;
     this.#contextId = null;
   }
 
@@ -220,6 +222,7 @@ export class A2UIClient {
     rendererCapabilities: Record<string, unknown>,
     options?: SendTurnOptions,
   ): Promise<A2UIClientTurnResult> {
+    const epoch = this.#sessionEpoch;
     const client = await this.#getClient();
     const parts = this.#buildOutgoingParts(message);
 
@@ -229,7 +232,7 @@ export class A2UIClient {
         role: 'user',
         parts,
         kind: 'message',
-        contextId: this.#contextId ?? undefined,
+        contextId: epoch === this.#sessionEpoch ? (this.#contextId ?? undefined) : undefined,
         metadata: {
           a2uiClientCapabilities: rendererCapabilities,
           ...(options?.inspector ? {a2uiPlaygroundInspector: true} : {}),
@@ -243,12 +246,14 @@ export class A2UIClient {
 
     const result = (response as SendMessageSuccessResponse).result as Task;
     if (result?.kind === 'task') {
-      this.#contextId = result.contextId ?? this.#contextId;
+      if (epoch === this.#sessionEpoch) {
+        this.#contextId = result.contextId ?? this.#contextId;
+      }
       const routed = this.#routeDataParts(result.status?.message?.parts);
       return {
         messages: routed.messages,
         trace: routed.trace,
-        contextId: this.#contextId,
+        contextId: epoch === this.#sessionEpoch ? this.#contextId : null,
       };
     }
 

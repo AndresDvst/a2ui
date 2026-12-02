@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 import json
 from typing import Any
 
+from a2ui.experimental.decision import redact_payload
 from commands import (
     VALID_BACKENDS,
     ParsedCommand,
@@ -31,7 +32,7 @@ from commands import (
     parse_render_mode,
 )
 from modes import COMPARE_MODES, PlaygroundSettings, RenderMode, RenderOutcome
-from renderers import PlaygroundRenderers, redact_payload
+from renderers import PlaygroundRenderers
 from surfaces import (
     GATED_PRESET_ALIASES,
     GATED_PRESET_BY_ALIAS,
@@ -79,9 +80,11 @@ class PlaygroundAgent:
         while len(self._sessions) >= _MAX_SESSIONS:
             evicted, _ = self._sessions.popitem(last=False)
             self._last_trace.pop(evicted, None)
+            self._renderers.release_session(evicted)
+        backend_kind, _, _ = self._renderers.backend_info(context_id)
         settings = PlaygroundSettings(
             mode=self._initial_mode,
-            backend_kind=self._renderers.backend_kind,
+            backend_kind=backend_kind,
         )
         self._sessions[context_id] = settings
         return settings
@@ -89,6 +92,38 @@ class PlaygroundAgent:
     def _set_settings(self, context_id: str, settings: PlaygroundSettings) -> None:
         self._sessions[context_id] = settings
         self._sessions.move_to_end(context_id)
+
+    def handle_client_action(
+        self,
+        action: Any,
+        *,
+        context_id: str,
+        include_trace: bool = False,
+    ) -> AgentTurnResult:
+        """Handles a surface button action on a `-status` card without wiping `main`."""
+        updated = self.get_settings(context_id).next_turn()
+        self._set_settings(context_id, updated)
+        safe_action = redact_payload(action)
+        action_name = (
+            str(safe_action.get("name"))
+            if isinstance(safe_action, Mapping) and safe_action.get("name")
+            else "action"
+        )
+        markdown = f"**Action received**: `{action_name}`"
+        if isinstance(safe_action, Mapping) and safe_action.get("context"):
+            ctx_json = json.dumps(safe_action["context"], indent=2, default=str)
+            markdown += f"\n\n```json\n{ctx_json}\n```"
+        result = self._status_result(
+            markdown,
+            settings=updated,
+            query=f"action:{action_name}",
+            include_trace=include_trace,
+            context_id=context_id,
+            payload={"action": safe_action},
+        )
+        if result.trace is not None:
+            self._last_trace[context_id] = result.trace
+        return result
 
     async def handle_rpc_messages(
         self,
@@ -100,15 +135,16 @@ class PlaygroundAgent:
         """Handles incoming `callAgentFunction` envelopes without calling an LLM."""
         settings = self.get_settings(context_id).next_turn()
         self._set_settings(context_id, settings)
+        backend_kind, model_id, endpoint_url = self._renderers.backend_info(context_id)
         outcome, calls = await self._renderers.run_rpc_call(
             rpc_messages, session_id=context_id
         )
         candidate = build_candidate_trace(
             outcome,
             calls,
-            backend_kind=self._renderers.backend_kind,
-            model_id=self._renderers.model_id,
-            endpoint_url=self._renderers.endpoint_url,
+            backend_kind=backend_kind,
+            model_id=model_id,
+            endpoint_url=endpoint_url,
         )
         trace = build_turn_trace(
             turn=settings.turn,
@@ -117,7 +153,7 @@ class PlaygroundAgent:
             compare=False,
             stage1_source="pasted_json",
             tool_name=None,
-            payload=list(rpc_messages),
+            payload=redact_payload(list(rpc_messages)),
             candidates=[candidate],
         )
         self._last_trace[context_id] = trace
@@ -177,6 +213,7 @@ class PlaygroundAgent:
                 settings=updated,
                 query=cmd.raw,
                 include_trace=include_trace,
+                context_id=context_id,
             )
         if cmd.kind == "trace":
             last = self._last_trace.get(context_id)
@@ -186,13 +223,18 @@ class PlaygroundAgent:
                 else "No decision trace recorded yet."
             )
             return self._status_result(
-                body, settings=settings, query=cmd.raw, include_trace=include_trace
+                body,
+                settings=settings,
+                query=cmd.raw,
+                include_trace=include_trace,
+                context_id=context_id,
             )
         if cmd.kind == "help":
+            backend_kind, model_id, _ = self._renderers.backend_info(context_id)
             help_md = format_help(
                 mode=settings.mode,
-                backend_kind=self._renderers.backend_kind,
-                model_id=self._renderers.model_id,
+                backend_kind=backend_kind,
+                model_id=model_id,
                 budget_ms=settings.budget_ms,
                 tool_aliases=TOOL_ALIASES,
                 form_aliases=RPC_FORM_ALIASES,
@@ -200,7 +242,11 @@ class PlaygroundAgent:
                 prose_aliases=PROSE_PRESET_ALIASES,
             )
             return self._status_result(
-                help_md, settings=settings, query=cmd.raw, include_trace=include_trace
+                help_md,
+                settings=settings,
+                query=cmd.raw,
+                include_trace=include_trace,
+                context_id=context_id,
             )
         return self._status_result(
             f"Unknown command `{cmd.raw}`. Type `/help` for available commands.",
@@ -208,6 +254,7 @@ class PlaygroundAgent:
             query=cmd.raw,
             include_trace=include_trace,
             ok=False,
+            context_id=context_id,
         )
 
     async def _cmd_mode(
@@ -226,6 +273,7 @@ class PlaygroundAgent:
                 query=f"/mode {arg}",
                 include_trace=include_trace,
                 ok=False,
+                context_id=context_id,
             )
         updated = replace(settings, mode=parsed)
         self._set_settings(context_id, updated)
@@ -242,6 +290,7 @@ class PlaygroundAgent:
             settings=updated,
             query=f"/mode {parsed.value}",
             include_trace=include_trace,
+            context_id=context_id,
         )
 
     async def _cmd_backend(
@@ -259,26 +308,30 @@ class PlaygroundAgent:
                 query=f"/backend {arg}",
                 include_trace=include_trace,
                 ok=False,
+                context_id=context_id,
             )
+        current_kind, _, _ = self._renderers.backend_info(context_id)
         try:
-            await self._renderers.set_backend(target)
+            await self._renderers.set_backend(target, session_id=context_id)
         except Exception as exc:
             return self._status_result(
                 f"Failed to switch backend to `{target}`: {exc}. Keeping"
-                f" `{self._renderers.backend_kind}`.",
+                f" `{current_kind}`.",
                 settings=settings,
                 query=f"/backend {target}",
                 include_trace=include_trace,
                 ok=False,
+                context_id=context_id,
             )
-        updated = replace(settings, backend_kind=self._renderers.backend_kind)
+        new_kind, new_model, _ = self._renderers.backend_info(context_id)
+        updated = replace(settings, backend_kind=new_kind)
         self._set_settings(context_id, updated)
         return self._status_result(
-            f"Switched decision backend to `{self._renderers.backend_kind}`"
-            f" (`{self._renderers.model_id}`).",
+            f"Switched decision backend to `{new_kind}` (`{new_model}`).",
             settings=updated,
             query=f"/backend {target}",
             include_trace=include_trace,
+            context_id=context_id,
         )
 
     def _cmd_budget(
@@ -296,6 +349,7 @@ class PlaygroundAgent:
                 query=f"/budget {arg}",
                 include_trace=include_trace,
                 ok=False,
+                context_id=context_id,
             )
         updated = replace(settings, budget_ms=budget)
         self._set_settings(context_id, updated)
@@ -305,6 +359,7 @@ class PlaygroundAgent:
             settings=updated,
             query=f"/budget {arg}",
             include_trace=include_trace,
+            context_id=context_id,
         )
 
     async def _cmd_tool(
@@ -323,6 +378,7 @@ class PlaygroundAgent:
                 query=f"/tool {arg}",
                 include_trace=include_trace,
                 ok=False,
+                context_id=context_id,
             )
         updated = settings.next_turn()
         active_mode = (
@@ -337,6 +393,7 @@ class PlaygroundAgent:
         prompt_with_data = (
             f"{entry.intent}\n\nData:\n```json\n{json.dumps(safe_payload, indent=2)}\n```"
         )
+        backend_kind, model_id, endpoint_url = self._renderers.backend_info(context_id)
         if active_mode is RenderMode.CASCADE:
             outcome, calls = await self._renderers.run_cascade(
                 prompt_with_data,
@@ -361,13 +418,14 @@ class PlaygroundAgent:
                 tool_output=payload,
                 actions=entry.actions,
                 surface_id="main",
+                session_id=context_id,
             )
         candidate = build_candidate_trace(
             outcome,
             calls,
-            backend_kind=self._renderers.backend_kind,
-            model_id=self._renderers.model_id,
-            endpoint_url=self._renderers.endpoint_url,
+            backend_kind=backend_kind,
+            model_id=model_id,
+            endpoint_url=endpoint_url,
         )
         trace = build_turn_trace(
             turn=updated.turn,
@@ -402,21 +460,24 @@ class PlaygroundAgent:
                 query=f"/gated {arg}",
                 include_trace=include_trace,
                 ok=False,
+                context_id=context_id,
             )
         updated = replace(settings.next_turn(), mode=RenderMode.GATED)
         self._set_settings(context_id, updated)
+        backend_kind, model_id, endpoint_url = self._renderers.backend_info(context_id)
         outcome, calls = await self._renderers.run_gated(
             template_id=preset.template_id,
             intent=preset.intent,
             payload=preset.payload,
             surface_id="main",
+            session_id=context_id,
         )
         candidate = build_candidate_trace(
             outcome,
             calls,
-            backend_kind=self._renderers.backend_kind,
-            model_id=self._renderers.model_id,
-            endpoint_url=self._renderers.endpoint_url,
+            backend_kind=backend_kind,
+            model_id=model_id,
+            endpoint_url=endpoint_url,
         )
         trace = build_turn_trace(
             turn=updated.turn,
@@ -451,20 +512,23 @@ class PlaygroundAgent:
                 query=f"/prose {arg}",
                 include_trace=include_trace,
                 ok=False,
+                context_id=context_id,
             )
         updated = replace(settings.next_turn(), mode=RenderMode.PROSE)
         self._set_settings(context_id, updated)
+        backend_kind, model_id, endpoint_url = self._renderers.backend_info(context_id)
         outcome, calls = await self._renderers.run_prose(
             prose=preset.prose,
             mock_values=preset.mock_values,
             surface_id="main",
+            session_id=context_id,
         )
         candidate = build_candidate_trace(
             outcome,
             calls,
-            backend_kind=self._renderers.backend_kind,
-            model_id=self._renderers.model_id,
-            endpoint_url=self._renderers.endpoint_url,
+            backend_kind=backend_kind,
+            model_id=model_id,
+            endpoint_url=endpoint_url,
         )
         trace = build_turn_trace(
             turn=updated.turn,
@@ -488,6 +552,8 @@ class PlaygroundAgent:
         context_id: str,
         settings: PlaygroundSettings,
         include_trace: bool,
+        *,
+        advance_turn: bool = True,
     ) -> AgentTurnResult:
         alias = arg.strip().lower() or "bug"
         form = RPC_FORM_BY_ALIAS.get(alias)
@@ -498,9 +564,12 @@ class PlaygroundAgent:
                 query=f"/form {arg}",
                 include_trace=include_trace,
                 ok=False,
+                context_id=context_id,
             )
-        updated = replace(settings.next_turn(), mode=RenderMode.RPC)
+        next_settings = settings.next_turn() if advance_turn else settings
+        updated = replace(next_settings, mode=RenderMode.RPC)
         self._set_settings(context_id, updated)
+        backend_kind, model_id, endpoint_url = self._renderers.backend_info(context_id)
         msgs = build_rpc_form_messages(form, surface_id="main")
         outcome = RenderOutcome(
             mode=RenderMode.RPC,
@@ -512,9 +581,9 @@ class PlaygroundAgent:
         candidate = build_candidate_trace(
             outcome,
             [],
-            backend_kind=self._renderers.backend_kind,
-            model_id=self._renderers.model_id,
-            endpoint_url=self._renderers.endpoint_url,
+            backend_kind=backend_kind,
+            model_id=model_id,
+            endpoint_url=endpoint_url,
         )
         trace = build_turn_trace(
             turn=updated.turn,
@@ -553,11 +622,21 @@ class PlaygroundAgent:
                 include_trace=include_trace,
             )
 
+        backend_kind, model_id, endpoint_url = self._renderers.backend_info(context_id)
         if updated.mode is RenderMode.PROSE:
-            prose_text = text.strip() or PROSE_PRESET_BY_ALIAS["order"].prose
+            stripped = text.strip()
+            if not stripped:
+                preset = PROSE_PRESET_BY_ALIAS["order"]
+                prose_text = preset.prose
+                mock_values: Mapping[str, Any] | None = preset.mock_values
+            else:
+                prose_text = stripped
+                mock_values = None
             outcome, calls = await self._renderers.run_prose(
                 prose=prose_text,
+                mock_values=mock_values,
                 surface_id="main",
+                session_id=context_id,
             )
             source = "llm"
             payload = {"prose": prose_text}
@@ -578,6 +657,7 @@ class PlaygroundAgent:
                 ),
                 payload=payload,
                 surface_id="main",
+                session_id=context_id,
             )
             source = "pasted_json" if pasted_payload is not None else "direct_tool"
         elif pasted_payload is not None or updated.mode is RenderMode.BINDER:
@@ -593,10 +673,13 @@ class PlaygroundAgent:
                 else "get_host_health",
                 tool_output=payload,
                 surface_id="main",
+                session_id=context_id,
             )
             source = "pasted_json" if pasted_payload is not None else "tool_call"
         elif updated.mode is RenderMode.RPC:
-            return self._cmd_form("bug", context_id, updated, include_trace)
+            return self._cmd_form(
+                "bug", context_id, updated, include_trace, advance_turn=False
+            )
         elif updated.mode in (RenderMode.EXPRESS, RenderMode.DIRECT):
             outcome, calls = await self._renderers.run_baseline(
                 text,
@@ -619,9 +702,9 @@ class PlaygroundAgent:
         candidate = build_candidate_trace(
             outcome,
             calls,
-            backend_kind=self._renderers.backend_kind,
-            model_id=self._renderers.model_id,
-            endpoint_url=self._renderers.endpoint_url,
+            backend_kind=backend_kind,
+            model_id=model_id,
+            endpoint_url=endpoint_url,
         )
         trace = build_turn_trace(
             turn=updated.turn,
@@ -651,6 +734,9 @@ class PlaygroundAgent:
         candidates: list[dict[str, Any]] = []
         for mode in COMPARE_MODES:
             sid = f"turn-{settings.turn}-{mode.value}"
+            backend_kind, model_id, endpoint_url = self._renderers.backend_info(
+                context_id
+            )
             if mode is RenderMode.CASCADE:
                 outcome, calls = await self._renderers.run_cascade(
                     text,
@@ -667,9 +753,9 @@ class PlaygroundAgent:
                 build_candidate_trace(
                     outcome,
                     calls,
-                    backend_kind=self._renderers.backend_kind,
-                    model_id=self._renderers.model_id,
-                    endpoint_url=self._renderers.endpoint_url,
+                    backend_kind=backend_kind,
+                    model_id=model_id,
+                    endpoint_url=endpoint_url,
                 )
             )
         trace = build_turn_trace(
@@ -696,11 +782,14 @@ class PlaygroundAgent:
         query: str,
         include_trace: bool,
         ok: bool = True,
+        context_id: str | None = None,
+        payload: Mapping[str, Any] | None = None,
     ) -> AgentTurnResult:
         sid = f"turn-{settings.turn}-status"
         msgs = build_status_card_messages(sid, markdown)
         if not include_trace:
             return AgentTurnResult(messages=msgs, trace=None)
+        backend_kind, model_id, endpoint_url = self._renderers.backend_info(context_id)
         outcome = RenderOutcome(
             mode=settings.mode,
             surface_id=sid,
@@ -712,10 +801,13 @@ class PlaygroundAgent:
         candidate = build_candidate_trace(
             outcome,
             [],
-            backend_kind=self._renderers.backend_kind,
-            model_id=self._renderers.model_id,
-            endpoint_url=self._renderers.endpoint_url,
+            backend_kind=backend_kind,
+            model_id=model_id,
+            endpoint_url=endpoint_url,
         )
+        trace_payload: dict[str, Any] = {"backend": backend_kind}
+        if payload is not None:
+            trace_payload.update(payload)
         trace = build_turn_trace(
             turn=settings.turn,
             query=query,
@@ -723,7 +815,7 @@ class PlaygroundAgent:
             compare=False,
             stage1_source="direct_tool",
             tool_name=None,
-            payload={"backend": self._renderers.backend_kind},
+            payload=trace_payload,
             candidates=[candidate],
         )
         return AgentTurnResult(messages=msgs, trace=trace)
