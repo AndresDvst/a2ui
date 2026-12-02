@@ -955,30 +955,41 @@ _STANDARD_MIXIN_DEFS = frozenset({"ComponentCommon", "Checkable"})
 
 
 def _is_standard_mixin_property_schema(
-    prop_name: str, prop_schema: Any, *, has_inline_id: bool = False
+    prop_name: str,
+    prop_schema: Any,
+    *,
+    has_inline_id: bool = False,
+    is_required: bool = False,
 ) -> bool:
     """Returns whether `prop_schema` is the standard ComponentCommon/Checkable mixin schema for `prop_name`.
 
-    A `$ref` to `AccessibilityAttributes`, `Checkable`, `CheckRule`, or
-    `ComponentCommonMetadata` is always the standard mixin. A bare `catalogId`
-    or `metadata` declared inline is the standard mixin only where
-    `ComponentCommon` was inlined: when the same `properties` block also
-    declares `id` (`has_inline_id`), and the property has the standard shape
-    (a string `catalogId`, or an object `metadata` whose only property is
-    `extensions`). Otherwise it is a property the component declares itself.
+    `@`-prefixed keys match their standard mixin schema directly. A bare
+    `accessibility`, `catalogId`, or `metadata` declared inline is the standard
+    `ComponentCommon` mixin only when the same `properties` block also declares
+    `id` (`has_inline_id`). A bare `checks` declared inline is the optional
+    `Checkable` mixin only when it is not required (`not is_required`).
+    Otherwise the property is one the component declares itself.
 
     Args:
         prop_name: The property's key.
         prop_schema: The property's schema.
         has_inline_id: Whether the `properties` block that declares the
             property also declares `id`.
+        is_required: Whether the `properties` block marks the property as
+            required.
     """
     if not isinstance(prop_schema, Mapping):
         return False
     ref = prop_schema.get("$ref")
     if prop_name in ("accessibility", "@accessibility"):
-        return isinstance(ref, str) and ref.endswith("/AccessibilityAttributes")
+        return (
+            (has_inline_id or prop_name == "@accessibility")
+            and isinstance(ref, str)
+            and ref.endswith("/AccessibilityAttributes")
+        )
     if prop_name in ("checks", "@checks"):
+        if prop_name == "checks" and is_required:
+            return False
         if isinstance(ref, str) and ref.endswith("/Checkable"):
             return True
         items = prop_schema.get("items")
@@ -1255,10 +1266,15 @@ def get_custom_envelope_properties(
         catalog.defs if isinstance(getattr(catalog, "defs", None), Mapping) else {}
     )
     custom_props: set[str] = set()
-    for piece_props in _declared_property_blocks(raw_schema, local_defs, set()):
+    for piece_props, piece_reqs in _declared_property_blocks(
+        raw_schema, local_defs, set()
+    ):
         for key in _ENVELOPE_MIXIN_CANDIDATE_KEYS:
             if key in piece_props and not _is_standard_mixin_property_schema(
-                key, piece_props[key], has_inline_id="id" in piece_props
+                key,
+                piece_props[key],
+                has_inline_id="id" in piece_props,
+                is_required=key in piece_reqs,
             ):
                 custom_props.add(key)
     return frozenset(custom_props)
@@ -1266,8 +1282,8 @@ def get_custom_envelope_properties(
 
 def _declared_property_blocks(
     schema: Any, local_defs: Mapping[str, Any], visited: set[str]
-) -> Iterator[Mapping[str, Any]]:
-    """Yields every `properties` block a component schema declares.
+) -> Iterator[tuple[Mapping[str, Any], frozenset[str]]]:
+    """Yields every `(properties, required)` pair a component schema declares.
 
     Follows local `$ref`s (other than the standard `ComponentCommon` and
     `Checkable` mixins) and `allOf`, `anyOf`, and `oneOf` branches, so a
@@ -1277,7 +1293,13 @@ def _declared_property_blocks(
         return
     props = schema.get("properties")
     if isinstance(props, Mapping):
-        yield props
+        raw_req = schema.get("required")
+        reqs = (
+            frozenset(r for r in raw_req if isinstance(r, str))
+            if isinstance(raw_req, list)
+            else frozenset()
+        )
+        yield props, reqs
     ref = schema.get("$ref")
     if isinstance(ref, str):
         def_name = _local_def_name(ref)
@@ -1318,8 +1340,14 @@ def _schema_references_checkable(
     if isinstance(props, Mapping):
         if "@checks" in props:
             return True
+        raw_req = schema.get("required")
+        reqs = (
+            frozenset(r for r in raw_req if isinstance(r, str))
+            if isinstance(raw_req, list)
+            else frozenset()
+        )
         if "checks" in props and _is_standard_mixin_property_schema(
-            "checks", props["checks"]
+            "checks", props["checks"], is_required="checks" in reqs
         ):
             return True
     all_of = schema.get("allOf")

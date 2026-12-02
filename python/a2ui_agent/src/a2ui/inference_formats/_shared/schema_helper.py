@@ -381,14 +381,19 @@ class CatalogSchemaHelper:
             # argument order is consistent across protocol versions. A property
             # keeps the position of its first occurrence; its schema comes from
             # `get_property_schema`, where the component's own definition wins.
+            inline_id_props: set[str] = set()
             for sub in _ordered_component_sub_schemas(schema):
                 ref = sub.get("$ref")
                 if isinstance(ref, str) and "Checkable" in ref:
                     is_checkable = True
                 sub_props = sub.get("properties")
                 if isinstance(sub_props, dict):
+                    has_id = "id" in sub_props
                     for pk, pv in sub_props.items():
-                        props.setdefault(pk, pv)
+                        if pk not in props:
+                            props[pk] = pv
+                            if has_id:
+                                inline_id_props.add(pk)
                 sub_reqs = sub.get("required")
                 if isinstance(sub_reqs, list):
                     for r in sub_reqs:
@@ -396,38 +401,53 @@ class CatalogSchemaHelper:
                             reqs.append(r)
 
             # A catalog may also declare the checks mixin inline: as the v1.0
-            # `@checks` key, or as a bare `checks` array of check rules.
-            if "@checks" in props or _is_standard_checks_schema(props.get("checks")):
+            # `@checks` key, or as an optional bare `checks` array of check rules.
+            # A required bare `checks` property is the component's own parameter.
+            if "@checks" in props or (
+                "checks" not in reqs and _is_standard_checks_schema(props.get("checks"))
+            ):
                 is_checkable = True
 
             # Bare names of the envelope mixins that the component declares as
-            # its own properties. A checkable component's own `checks` is the
-            # checks slot, and a `catalogId` with the standard mixin schema is
-            # the catalog override.
+            # its own properties. A checkable component's optional `checks` is
+            # the checks slot; inlined ComponentCommon fields (`catalogId`,
+            # `metadata`, `accessibility`) are only treated as mixins when
+            # declared alongside `id` in the same properties block (or matching
+            # the standard catalogId description).
             custom_envelope = {k for k in ENVELOPE_MIXIN_NAMES if k in props}
-            if "checks" in custom_envelope and _is_standard_checks_schema(
-                props["checks"]
+            if (
+                "checks" in custom_envelope
+                and "checks" not in reqs
+                and _is_standard_checks_schema(props["checks"])
             ):
                 custom_envelope.discard("checks")
-            if "catalogId" in custom_envelope and _is_standard_catalog_id_schema(
-                props["catalogId"]
+            if "catalogId" in custom_envelope and (
+                "catalogId" in inline_id_props
+                or _is_standard_catalog_id_schema(props["catalogId"])
             ):
                 custom_envelope.discard("catalogId")
             meta_schema = props.get("metadata")
             if (
-                isinstance(meta_schema, dict)
+                "metadata" in inline_id_props
+                and isinstance(meta_schema, dict)
                 and isinstance(meta_schema.get("properties"), dict)
                 and set(meta_schema["properties"]) == {"extensions"}
                 and meta_schema.get("additionalProperties") is False
             ):
                 custom_envelope.discard("metadata")
             a11y_schema = props.get("accessibility")
-            if isinstance(a11y_schema, dict) and (
-                str(a11y_schema.get("$ref", "")).endswith("/AccessibilityAttributes")
-                or (
-                    isinstance(a11y_schema.get("properties"), dict)
-                    and {"label", "description"} <= set(a11y_schema["properties"])
-                    and a11y_schema.get("additionalProperties") is False
+            if (
+                "accessibility" in inline_id_props
+                and isinstance(a11y_schema, dict)
+                and (
+                    str(a11y_schema.get("$ref", "")).endswith(
+                        "/AccessibilityAttributes"
+                    )
+                    or (
+                        isinstance(a11y_schema.get("properties"), dict)
+                        and {"label", "description"} <= set(a11y_schema["properties"])
+                        and a11y_schema.get("additionalProperties") is False
+                    )
                 )
             ):
                 custom_envelope.discard("accessibility")

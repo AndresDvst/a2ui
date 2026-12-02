@@ -1727,3 +1727,54 @@ def test_payload_validator_keeps_custom_property_declared_in_one_of_beside_any_o
         "catalogId": "page-catalog",
         "@metadata": {"extensions": {"trace": "t1"}},
     })
+
+
+def test_custom_accessibility_and_required_checks_without_inline_id():
+    from a2ui.core.catalog import (
+        get_custom_envelope_properties,
+        is_component_checkable,
+    )
+
+    cat = _v10_single_component_catalog({
+        "type": "object",
+        "properties": {
+            "component": {"const": "Widget"},
+            "accessibility": {
+                "$ref": "common_types.json#/$defs/AccessibilityAttributes"
+            },
+            "checks": {
+                "type": "array",
+                "items": {"$ref": "common_types.json#/$defs/CheckRule"},
+            },
+        },
+        "required": ["component", "accessibility", "checks"],
+    })
+    assert get_custom_envelope_properties(cat, "Widget") == frozenset(
+        {"accessibility", "checks"}
+    )
+    assert not is_component_checkable(cat, "Widget")
+    PayloadValidator(cat, config=ValidationConfig()).validate_component({
+        "id": "root",
+        "component": "Widget",
+        "accessibility": {"label": "Email field"},
+        "checks": [{"condition": {"@path": "/valid"}, "message": "Invalid"}],
+    })
+
+    # When `id` is inlined alongside bare accessibility and checks is optional,
+    # both remain standard mixins.
+    inlined_cat = _v10_single_component_catalog({
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"},
+            "accessibility": {
+                "$ref": "common_types.json#/$defs/AccessibilityAttributes"
+            },
+            "checks": {
+                "type": "array",
+                "items": {"$ref": "common_types.json#/$defs/CheckRule"},
+            },
+        },
+        "required": ["id"],
+    })
+    assert get_custom_envelope_properties(inlined_cat, "Widget") == frozenset()
+    assert is_component_checkable(inlined_cat, "Widget")

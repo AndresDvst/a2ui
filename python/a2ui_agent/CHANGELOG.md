@@ -17,6 +17,10 @@
   descriptions precedence over docstrings, stop over-broadening non-`Dynamic*`
   unions, and expose public `macro_names`, `has_macro`, `expand_macro`, and
   `aexpand_macro` helpers on `MacroExpander`.
+- Fix `checks` and `accessibility` macro parameters across `CatalogSchemaHelper`,
+  `ExpressFormat`, `DirectJsonFormat`, and `MacroExpander` so declared
+  `accessibility` and required or optional `checks: Sequence[CheckRule]`
+  parameters bind cleanly instead of colliding with v1.0 envelope mixins.
 - `resolve_catalogs` reads the capabilities of v0.9 and v0.9.1 catalogs from
   the `v0.9.1` entry, falling back to `v0.9` when `v0.9.1` is absent or
   activates no catalog. When a renderer sends both entries, both are validated,

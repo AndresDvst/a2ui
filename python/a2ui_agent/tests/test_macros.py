@@ -25,6 +25,7 @@ import copy
 from enum import Enum, IntEnum
 import functools
 import gc
+import json
 import logging
 from typing import Annotated, Any, Literal, Optional, Sequence
 import warnings
@@ -67,6 +68,7 @@ from a2ui.core.schema.v1_0 import (
     UpdateDataModel as UpdateDataModelV10,
     UpdateDataModelMessage as UpdateDataModelMessageV10,
 )
+from a2ui.inference_formats.direct_json import DirectJsonFormat
 from a2ui.inference_formats.express import ExpressFormat
 from a2ui.parser import to_message_dicts
 from a2ui.transformers.macros import MacroExpander, macro
@@ -3350,3 +3352,119 @@ async def test_public_macro_expander_inspection_and_single_macro_helpers():
     assert async_out == [
         {"component": "Text", "id": "a1", "text": "async Grace", "variant": "body"}
     ]
+
+
+def test_v10_macros_declaring_checks_and_accessibility_work_in_express_and_direct_json():
+    """Macros declaring required/optional checks and accessibility params work end-to-end across Express, Direct JSON, and MessageProcessor."""
+    basic = BasicCatalog("1.0")
+
+    @macro
+    def FormCard(
+        label: str, checks: Sequence[builder_v1_0.CheckRule]
+    ) -> builder_v1_0.Card:
+        return builder_v1_0.Card(
+            child=builder_v1_0.TextField(
+                label=label,
+                value=builder_v1_0.DataBinding(path="/input"),
+                checks=list(checks),
+            )
+        )
+
+    @macro
+    def OptionalFormCard(
+        label: str, checks: Sequence[builder_v1_0.CheckRule] = ()
+    ) -> builder_v1_0.Card:
+        return builder_v1_0.Card(
+            child=builder_v1_0.TextField(
+                label=label,
+                value=builder_v1_0.DataBinding(path="/opt"),
+                checks=list(checks) if checks else None,
+            )
+        )
+
+    @macro
+    def A11yCard(
+        title: str, accessibility: builder_v1_0.AccessibilityAttributes
+    ) -> builder_v1_0.Card:
+        return builder_v1_0.Card(
+            child=builder_v1_0.Text(text=title),
+            accessibility=accessibility,
+        )
+
+    exp = MacroExpander([FormCard, OptionalFormCard, A11yCard])
+    inf_catalogs = exp.transform_catalogs([basic])
+
+    # 1. Express end-to-end: required checks, optional checks, and accessibility param
+    express_fmt = ExpressFormat(catalogs=inf_catalogs, surface_id="main")
+    prompt = express_fmt.prompt_generator.generate()
+    assert "A11yCard(title (static), accessibility (static))" in prompt
+
+    express_parts = express_fmt.create_parser().parse_response(
+        '<a2ui>\nsurface("main")\nf1 = FormCard(label="Email", checks=[{condition:'
+        ' $/ok, message: "Required"}])\nf2 = OptionalFormCard(label="Nick",'
+        ' checks=[{condition: $/ok, message: "Optional"}])\na1 ='
+        ' A11yCard(title="Status", accessibility={label: "Status card"})\nroot ='
+        " Column([f1, f2, a1])\n</a2ui>"
+    )
+    assert express_parts[0].a2ui is not None
+    lowered_express = exp.transform_to_transport(express_parts[0].a2ui)
+    mp = MessageProcessor(
+        [basic],
+        options=MessageProcessorOptions(validation_config=STRICT_VALIDATION),
+    )
+    mp.process_messages(to_message_dicts(lowered_express))
+
+    by_id = {c["id"]: c for c in lowered_express[0].create_surface.components}
+    assert by_id["f1"]["component"] == "Card"
+    assert "@checks" not in by_id["f1"]
+    f1_tf = by_id[by_id["f1"]["child"]]
+    assert f1_tf["component"] == "TextField"
+    assert f1_tf["@checks"] == [{"condition": {"@path": "/ok"}, "message": "Required"}]
+    assert by_id["f2"]["component"] == "Card"
+    assert "@checks" not in by_id["f2"]
+    f2_tf = by_id[by_id["f2"]["child"]]
+    assert f2_tf["@checks"] == [{"condition": {"@path": "/ok"}, "message": "Optional"}]
+    assert by_id["a1"]["component"] == "Card"
+    assert by_id["a1"]["@accessibility"] == {"label": "Status card"}
+
+    # 2. Direct JSON end-to-end
+    dj_fmt = DirectJsonFormat(catalogs=inf_catalogs)
+
+    dj_payload = json.dumps([{
+        "version": "1.0",
+        "createSurface": {
+            "surfaceId": "dj",
+            "components": [
+                {
+                    "id": "root",
+                    "component": "Column",
+                    "@catalogId": basic.catalog_id,
+                    "children": ["f1", "a1"],
+                },
+                {
+                    "id": "f1",
+                    "component": "FormCard",
+                    "@catalogId": exp.macro_catalog_id,
+                    "label": "Email",
+                    "checks": [{"condition": {"@path": "/ok"}, "message": "Required"}],
+                },
+                {
+                    "id": "a1",
+                    "component": "A11yCard",
+                    "@catalogId": exp.macro_catalog_id,
+                    "title": "Status",
+                    "accessibility": {"label": "Status card"},
+                },
+            ],
+        },
+    }])
+    dj_parts = dj_fmt.create_parser().parse_response(
+        f"<a2ui-json>\n{dj_payload}\n</a2ui-json>"
+    )
+    assert dj_parts[0].a2ui is not None
+    lowered_dj = exp.transform_to_transport(dj_parts[0].a2ui)
+    mp_dj = MessageProcessor(
+        [basic],
+        options=MessageProcessorOptions(validation_config=STRICT_VALIDATION),
+    )
+    mp_dj.process_messages(to_message_dicts(lowered_dj))

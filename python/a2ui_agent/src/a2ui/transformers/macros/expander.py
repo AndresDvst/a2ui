@@ -45,7 +45,10 @@ from a2ui.transformers.macros.macro import (
     _normalize_version_family,
     _validate_v1_0_macro_name,
 )
-from a2ui.transformers.macros.processor import _MacroProcessor
+from a2ui.transformers.macros.processor import (
+    _MacroProcessor,
+    _is_check_rule_sequence_type,
+)
 from a2ui.utils import to_version_number
 from a2ui.utils.component_envelope import (
     ENVELOPE_MIXIN_NAMES,
@@ -94,6 +97,7 @@ def _apply_envelope_fields(
     protocol_version: str | None = None,
     root_is_checkable: bool | None = None,
     macro_name: str | None = None,
+    checks_consumed_by_param: bool = False,
 ) -> None:
     """Propagates root envelope fields from a macro instance onto its expanded root.
 
@@ -128,7 +132,7 @@ def _apply_envelope_fields(
         else:
             root_comp[a11y_key] = a11y_copy
 
-    checks = read("checks")
+    checks = None if checks_consumed_by_param else read("checks")
     if checks is not None:
         if root_is_checkable is False:
             root_name = root_comp.get("component")
@@ -190,6 +194,7 @@ class _ResolvedInvocation:
     instance_id: str | None
     effective_catalog_id: str | None
     params: dict[str, Any]
+    checks_consumed_by_param: bool = False
 
 
 @dataclass
@@ -1317,12 +1322,23 @@ class MacroExpander:
                     custom_properties=meta.parameters,
                 )
             }
+        checks_consumed_by_param = False
+        if (
+            ctx.is_v1_0
+            and "checks" in meta.parameters
+            and "checks" not in params
+            and "@checks" in comp
+            and _is_check_rule_sequence_type(meta.parameters["checks"].type_hint)
+        ):
+            params["checks"] = comp["@checks"]
+            checks_consumed_by_param = True
         return _ResolvedInvocation(
             meta=meta,
             name=c_name,
             instance_id=c_id if isinstance(c_id, str) else None,
             effective_catalog_id=effective_catalog_id,
             params=params,
+            checks_consumed_by_param=checks_consumed_by_param,
         )
 
     def _handle_expansion_error(
@@ -1453,6 +1469,7 @@ class MacroExpander:
                         expanded_macro, instance_id=inv.instance_id, ctx=ctx
                     ),
                     macro_name=inv.name,
+                    checks_consumed_by_param=inv.checks_consumed_by_param,
                 )
                 expanded_sub = self._expand_component_list(
                     expanded_macro,
@@ -1537,6 +1554,7 @@ class MacroExpander:
                         expanded_macro, instance_id=inv.instance_id, ctx=ctx
                     ),
                     macro_name=inv.name,
+                    checks_consumed_by_param=inv.checks_consumed_by_param,
                 )
                 expanded_sub = await self._aexpand_component_list(
                     expanded_macro,
