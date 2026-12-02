@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from enum import Enum
 import math
+from typing import Any
 
 
 class _WireEnum(str, Enum):
@@ -50,3 +52,21 @@ def _validate_unit_interval(value: float, *, name: str) -> float:
             f"{name} must be a finite number in [0.0, 1.0], got {value!r}."
         )
     return float(value)
+
+
+def _compose_secret_filter(
+    is_secret: Callable[[Any], bool] | None,
+) -> Callable[[Any], bool] | None:
+    """Composes a custom `is_secret` predicate additively with `is_secret_pointer`.
+
+    `DefaultSecretFilter` instances are returned as-is so explicit allowlists
+    remain effective; any other custom callable is OR-ed with `is_secret_pointer`
+    so callers adding one extra secret key never silently expose default secrets.
+    """
+    if is_secret is None:
+        return None
+    from .payload_inspector import DefaultSecretFilter, is_secret_pointer
+
+    if isinstance(is_secret, DefaultSecretFilter):
+        return is_secret
+    return lambda ptr: is_secret_pointer(ptr) or bool(is_secret(ptr))

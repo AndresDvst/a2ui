@@ -245,8 +245,8 @@ Every property returned by `component_property_infos` is classified into one of 
 If you want to publish a reusable A2UI extension package (on PyPI or an internal index), follow the same boundaries that `a2ui-agent-experimental` uses:
 
 1. Declare only `a2ui-core` and `a2ui-agent-sdk` in your `dependencies` in `pyproject.toml`. Keep your core logic independent of specific agent frameworks, transports, and LLM client SDKs.
-2. Import only from public package exports (such as `a2ui.core`, `a2ui.core.basic_catalog`, `a2ui.core.schema`, `a2ui.builder.v1_0`, `a2ui.processor`, `a2ui.utils`, `a2ui.transformers.macros`, `a2ui.inference_formats`, and `a2ui.inference_formats.express`). Avoid importing any module whose name starts with an underscore.
-3. Add an `ast`-based unit test that fails CI if any file imports private `a2ui._*` modules or loads framework/transport dependencies.
+2. Import only from the top-level public facade modules (`a2ui.core`, `a2ui.core.basic_catalog`, `a2ui.core.schema`, `a2ui.builder.v1_0`, `a2ui.processor`, `a2ui.utils`, `a2ui.transformers.macros`, `a2ui.inference_formats`, and `a2ui.inference_formats.express`). Never deep-import internal submodules (even those without a leading underscore).
+3. Add an `ast`-based unit test that allowlists those public facade modules, verifies every imported name is in the target module's `__all__` (with no leading underscore), and fails CI if any file loads framework/transport dependencies.
 
 ```toml
 [project]

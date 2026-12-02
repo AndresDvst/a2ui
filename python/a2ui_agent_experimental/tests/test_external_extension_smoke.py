@@ -217,20 +217,46 @@ class _ToyExternalProseUpgrader:
         return compiled
 
 
+_ALLOWED_A2UI_FACADES = frozenset({
+    "a2ui.builder.v1_0",
+    "a2ui.core",
+    "a2ui.core.basic_catalog",
+    "a2ui.core.schema",
+    "a2ui.inference_formats",
+    "a2ui.inference_formats.express",
+    "a2ui.processor",
+    "a2ui.transformers.macros",
+    "a2ui.utils",
+})
+
+
 def test_smoke_file_uses_no_a2ui_decision_adk_or_private_imports() -> None:
+    import importlib
+
     tree = ast.parse(Path(__file__).read_text(encoding="utf-8"), filename=__file__)
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
-            assert not node.module.startswith("a2ui.experimental.decision")
-            assert not node.module.startswith("a2ui.adk")
             assert not node.module.startswith("google.adk")
-            assert "._" not in node.module
+            if node.module == "a2ui" or node.module.startswith("a2ui."):
+                assert (
+                    node.module in _ALLOWED_A2UI_FACADES
+                ), f"Deep or disallowed A2UI import: {node.module}"
+                mod = importlib.import_module(node.module)
+                public_all = set(getattr(mod, "__all__", ()))
+                for alias in node.names:
+                    assert not alias.name.startswith(
+                        "_"
+                    ), f"Private symbol import: {node.module}.{alias.name}"
+                    assert (
+                        alias.name in public_all
+                    ), f"Symbol {alias.name!r} is not in {node.module}.__all__"
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                assert not alias.name.startswith("a2ui.experimental.decision")
-                assert not alias.name.startswith("a2ui.adk")
                 assert not alias.name.startswith("google.adk")
-                assert "._" not in alias.name
+                if alias.name == "a2ui" or alias.name.startswith("a2ui."):
+                    assert (
+                        alias.name in _ALLOWED_A2UI_FACADES
+                    ), f"Deep or disallowed A2UI import: {alias.name}"
 
 
 def test_third_party_tool_binder_and_prose_upgrader_end_to_end() -> None:

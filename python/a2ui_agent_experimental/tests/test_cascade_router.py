@@ -957,6 +957,11 @@ async def test_context_conversation_input_parts_and_custom_batch_formatter() -> 
         custom_backend,
         config=CascadeConfig(batch_formatter=_custom_formatter),
     )
-    custom_decision = await custom_router.route("Hola", [_basic_v1()])
+    custom_decision = await custom_router.route(
+        "Hola", [_basic_v1()], latency_budget_ms=10.0
+    )
     assert custom_decision.tier is CascadeTier.TEXT_ONLY
     assert custom_backend.batches[0].state == "CUSTOM_STATE: Hola"
+
+    with pytest.raises(ValueError, match="missing required question IDs"):
+        await custom_router.route("Hola", [_basic_v1()])

@@ -164,8 +164,8 @@ class _SlidingWindowLimiter:
         """Sliding-window duration in seconds."""
         return self._window_seconds
 
-    def _evict_stale_or_oldest(self, cutoff: float) -> None:
-        """Bounds tracked session count by sweeping expired buckets then LRU."""
+    def _evict_stale(self, cutoff: float) -> None:
+        """Removes buckets whose latest call has aged out of the sliding window."""
         stale = [
             sid
             for sid, bucket in self._buckets.items()
@@ -173,8 +173,6 @@ class _SlidingWindowLimiter:
         ]
         for sid in stale:
             del self._buckets[sid]
-        while len(self._buckets) >= self._max_sessions:
-            self._buckets.popitem(last=False)
 
     def try_acquire(self, session_id: str) -> bool:
         """Records one call for `session_id` if within quota, returning True."""
@@ -184,7 +182,9 @@ class _SlidingWindowLimiter:
             cutoff = now - self._window_seconds
             bucket = self._buckets.get(session_id)
             if bucket is None:
-                self._evict_stale_or_oldest(cutoff)
+                self._evict_stale(cutoff)
+                if len(self._buckets) >= self._max_sessions:
+                    return False
                 bucket = deque()
                 self._buckets[session_id] = bucket
             else:
@@ -291,16 +291,30 @@ def _build_single_predicate_function(
                 _GENERIC_PREDICATE_ERROR_MESSAGE,
                 code=RpcErrorCode.EXECUTION_ERROR,
             ) from None
-        if not answers:
+        by_id = {ans.question_id: ans for ans in answers}
+        ans = by_id.get(question.id)
+        if ans is None or "yes" not in ans.distribution.probabilities:
             logger.warning(
-                "Decision model returned no answers for predicate '%s'.",
+                "Decision model returned no valid 'yes' answer for predicate '%s'.",
                 spec.name,
             )
             raise A2uiRpcError(
                 _GENERIC_PREDICATE_ERROR_MESSAGE,
                 code=RpcErrorCode.EXECUTION_ERROR,
             )
-        return bool(answers[0].yes >= _YES_PROBABILITY_THRESHOLD)
+        yes_prob = ans.distribution.probabilities["yes"]
+        if not math.isfinite(yes_prob) or not (0.0 <= yes_prob <= 1.0):
+            logger.warning(
+                "Decision model returned out-of-range probability %r for predicate"
+                " '%s'.",
+                yes_prob,
+                spec.name,
+            )
+            raise A2uiRpcError(
+                _GENERIC_PREDICATE_ERROR_MESSAGE,
+                code=RpcErrorCode.EXECUTION_ERROR,
+            )
+        return bool(yes_prob >= _YES_PROBABILITY_THRESHOLD)
 
     return AgentFunction(
         spec.name,

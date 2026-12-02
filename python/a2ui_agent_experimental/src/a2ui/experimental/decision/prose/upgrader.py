@@ -16,11 +16,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Collection, Mapping, Sequence
+from datetime import date, datetime
 import math
 import re
 import time
 from typing import Any, Literal
+import unicodedata
 
 from a2ui.core import A2uiCatalogError, CatalogApi
 from a2ui.utils import RendererState, commit_or_validate_messages, seed_surface_catalogs
@@ -35,7 +38,7 @@ from .. import (
     invoke_decision_model,
     redact_payload,
 )
-from .._internal import _validate_unit_interval
+from .._internal import _compose_secret_filter, _validate_unit_interval
 from .._types import AgentToRendererMessage
 from .._warnings import experimental
 from ..binder._express import ExpressSurfaceTemplate
@@ -56,7 +59,204 @@ DEFAULT_MIN_TEMPLATE_CONFIDENCE = 0.65
 _PROBE_SURFACE_ID = "prose_surface_template_probe"
 
 
-_NUMBER_TOKEN_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
+_NUMBER_TOKEN_RE = re.compile(
+    r"(?<!\w)(?:(?<![\d])-(?=\d))?\d+(?:,\d{3})*(?:\.\d+)?(?!\w)"
+)
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?:^|\b)(?:not|no|never|without|isn't|aren't|wasn't|weren't|didn't|"
+    r"doesn't|don't|can't|cannot|won't)\s+$",
+    re.IGNORECASE,
+)
+_BOOL_TRUE_RE = re.compile(
+    r"\b(?:yes|true|enabled|active|confirmed|approved|on|available|paid|"
+    r"completed|verified)\b",
+    re.IGNORECASE,
+)
+_BOOL_FALSE_RE = re.compile(
+    r"\b(?:no|false|disabled|inactive|denied|rejected|off|unavailable|unpaid|"
+    r"canceled|cancelled|not|none|never)\b",
+    re.IGNORECASE,
+)
+_ISO_DATE_RE = re.compile(r"(?<!\w)(\d{4}-\d{2}-\d{2})(?!\w)")
+_SLASH_DATE_RE = re.compile(r"(?<!\w)(\d{1,2})/(\d{1,2})/(\d{4})(?!\w)")
+_MONTH_NAMES = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+_NAMED_DATE_RE = re.compile(
+    r"\b([A-Za-z]{3,9})\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b"
+    r"|\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9}),?\s+(\d{4})\b"
+)
+_TIME_TOKEN_RE = re.compile(
+    r"(?<!\w)(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AaPp][Mm]))?(?!\w)"
+)
+_ISO_DURATION_RE = re.compile(
+    r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_text(text: str) -> str:
+    """Normalizes `text` with NFKC and collapsed single spaces."""
+    return " ".join(unicodedata.normalize("NFKC", text).split())
+
+
+def _token_boundary_search(
+    haystack: str, needle: str, *, ignore_case: bool = False
+) -> re.Match[str] | None:
+    """Searches `haystack` for `needle` bounded by non-word characters."""
+    if not needle:
+        return None
+    prefix = r"(?<!\w)" if re.match(r"\w", needle[0]) else ""
+    suffix = r"(?!\w)" if re.match(r"\w", needle[-1]) else ""
+    flags = re.IGNORECASE if ignore_case else 0
+    return re.search(f"{prefix}{re.escape(needle)}{suffix}", haystack, flags)
+
+
+def _extract_dates_from_span(span: str) -> set[date]:
+    """Parses ISO, slash, and named-month dates appearing in `span`."""
+    found: set[date] = set()
+    for match in _ISO_DATE_RE.finditer(span):
+        try:
+            found.add(date.fromisoformat(match.group(1)))
+        except ValueError:
+            pass
+    for match in _SLASH_DATE_RE.finditer(span):
+        m, d, y = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        try:
+            found.add(date(y, m, d))
+        except ValueError:
+            pass
+    for match in _NAMED_DATE_RE.finditer(span):
+        if match.group(1):
+            mon = _MONTH_NAMES.get(match.group(1).lower())
+            day_i, year_i = int(match.group(2)), int(match.group(3))
+        else:
+            mon = _MONTH_NAMES.get(match.group(5).lower())
+            day_i, year_i = int(match.group(4)), int(match.group(6))
+        if mon is not None:
+            try:
+                found.add(date(year_i, mon, day_i))
+            except ValueError:
+                pass
+    return found
+
+
+def _date_matches_span(value: str, norm_span: str) -> bool:
+    """Returns whether ISO date `value` is grounded in `norm_span`."""
+    try:
+        target = date.fromisoformat(value.strip())
+    except ValueError:
+        return False
+    return target in _extract_dates_from_span(norm_span)
+
+
+def _time_matches_span(value: str, norm_span: str) -> bool:
+    """Returns whether time `value` matches a time token in `norm_span`."""
+    val_norm = _normalize_text(value)
+    if _token_boundary_search(norm_span, val_norm, ignore_case=True) is not None:
+        return True
+    val_match = _TIME_TOKEN_RE.search(val_norm)
+    if val_match is None:
+        return False
+    target_h, target_m = int(val_match.group(1)), int(val_match.group(2))
+    ampm = (val_match.group(4) or "").lower()
+    if ampm == "pm" and target_h < 12:
+        target_h += 12
+    elif ampm == "am" and target_h == 12:
+        target_h = 0
+    for match in _TIME_TOKEN_RE.finditer(norm_span):
+        h, m = int(match.group(1)), int(match.group(2))
+        s_ampm = (match.group(4) or "").lower()
+        if s_ampm == "pm" and h < 12:
+            h += 12
+        elif s_ampm == "am" and h == 12:
+            h = 0
+        if (h, m) == (target_h, target_m):
+            return True
+    return False
+
+
+def _datetime_matches_span(value: str, norm_span: str) -> bool:
+    """Returns whether ISO datetime `value` is grounded in `norm_span`."""
+    val_norm = _normalize_text(value)
+    if _token_boundary_search(norm_span, val_norm, ignore_case=True) is not None:
+        return True
+    try:
+        dt = datetime.fromisoformat(val_norm.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if dt.date() not in _extract_dates_from_span(norm_span):
+        return False
+    if dt.hour != 0 or dt.minute != 0:
+        return _time_matches_span(f"{dt.hour:02d}:{dt.minute:02d}", norm_span)
+    return True
+
+
+def _duration_matches_span(value: str, norm_span: str) -> bool:
+    """Returns whether duration `value` is grounded in `norm_span`."""
+    val_norm = _normalize_text(value)
+    if _token_boundary_search(norm_span, val_norm, ignore_case=True) is not None:
+        return True
+    iso = _ISO_DURATION_RE.match(val_norm)
+    if iso is None:
+        return False
+    unit_patterns = [
+        (iso.group(1), r"(?:d|day|days)"),
+        (iso.group(2), r"(?:h|hr|hrs|hour|hours)"),
+        (iso.group(3), r"(?:m|min|mins|minute|minutes)"),
+        (iso.group(4), r"(?:s|sec|secs|second|seconds)"),
+    ]
+    present = [(num, pat) for num, pat in unit_patterns if num is not None]
+    if not present:
+        return False
+    return all(
+        re.search(rf"(?<!\w){re.escape(num)}\s*{pat}(?!\w)", norm_span, re.IGNORECASE)
+        is not None
+        for num, pat in present
+    )
+
+
+def _text_grounded_without_negation(
+    norm_prose: str, norm_span: str, norm_val: str
+) -> bool:
+    """Matches `norm_val` in `norm_span` case-sensitively with token boundaries and negation check."""
+    if not norm_val:
+        return False
+    span_match = _token_boundary_search(norm_span, norm_val)
+    if span_match is None:
+        return False
+    if _NEGATION_PREFIX_RE.search(norm_span[: span_match.start()]):
+        return False
+    prose_span_match = _token_boundary_search(norm_prose, norm_span)
+    if prose_span_match is None:
+        return False
+    val_start_in_prose = prose_span_match.start() + span_match.start()
+    if _NEGATION_PREFIX_RE.search(norm_prose[:val_start_in_prose]):
+        return False
+    return True
 
 
 def _is_grounded_in_prose(
@@ -66,21 +266,23 @@ def _is_grounded_in_prose(
     field_type: FieldType,
     value: Any,
 ) -> bool:
-    """Returns whether `span` appears in `prose` and supports `value`."""
+    """Returns whether `span` appears in `prose` on token boundaries and supports `value`."""
     if not span or not span.strip():
         return False
-    norm_span = " ".join(span.split()).lower()
-    norm_prose = " ".join(prose.split()).lower()
-    if norm_span not in norm_prose:
+    norm_span = _normalize_text(span)
+    norm_prose = _normalize_text(prose)
+    if _token_boundary_search(norm_prose, norm_span) is None:
         return False
     if field_type is FieldType.TEXT and isinstance(value, str):
-        norm_val = " ".join(value.split()).lower()
-        return bool(norm_val) and norm_val in norm_span
+        return _text_grounded_without_negation(
+            norm_prose, norm_span, _normalize_text(value)
+        )
     if field_type is FieldType.LIST_TEXT and isinstance(value, list):
-        return all(
+        return bool(value) and all(
             isinstance(item, str)
-            and bool(" ".join(item.split()).lower())
-            and " ".join(item.split()).lower() in norm_span
+            and _text_grounded_without_negation(
+                norm_prose, norm_span, _normalize_text(item)
+            )
             for item in value
         )
     if (
@@ -88,12 +290,34 @@ def _is_grounded_in_prose(
         and isinstance(value, (int, float))
         and not isinstance(value, bool)
     ):
-        tokens = [float(tok.replace(",", "")) for tok in _NUMBER_TOKEN_RE.findall(span)]
+        tokens = [
+            float(tok.replace(",", "")) for tok in _NUMBER_TOKEN_RE.findall(norm_span)
+        ]
         return any(
             math.isclose(tok, float(value), rel_tol=1e-6, abs_tol=1e-9)
             for tok in tokens
         )
-    return True
+    if field_type is FieldType.BOOLEAN and isinstance(value, bool):
+        if value:
+            return (
+                _BOOL_TRUE_RE.search(norm_span) is not None
+                and _BOOL_FALSE_RE.search(norm_span) is None
+            )
+        return _BOOL_FALSE_RE.search(norm_span) is not None
+    if field_type is FieldType.DATE and isinstance(value, str):
+        return _date_matches_span(value, norm_span)
+    if field_type is FieldType.LIST_DATE and isinstance(value, list):
+        return bool(value) and all(
+            isinstance(item, str) and _date_matches_span(item, norm_span)
+            for item in value
+        )
+    if field_type is FieldType.TIME and isinstance(value, str):
+        return _time_matches_span(value, norm_span)
+    if field_type is FieldType.DATETIME and isinstance(value, str):
+        return _datetime_matches_span(value, norm_span)
+    if field_type is FieldType.DURATION and isinstance(value, str):
+        return _duration_matches_span(value, norm_span)
+    return False
 
 
 def _matches_field_type(field_type: FieldType, value: Any) -> bool:
@@ -201,7 +425,7 @@ class ProseSurfaceUpgrader:
             else ExtractionThresholds()
         )
         self._on_extractor_error: Literal["abstain", "raise"] = on_extractor_error
-        self._is_secret = is_secret
+        self._is_secret = _compose_secret_filter(is_secret)
         self._templates: dict[str, ProseTemplateSpec] = {}
         self._express_templates: dict[str, ExpressSurfaceTemplate] = {}
         for tmpl in templates:
@@ -322,26 +546,53 @@ class ProseSurfaceUpgrader:
         tmpl_prob: float,
         timeout_seconds: float | None,
     ) -> tuple[ExtractionResult | None, ProseUpgradeResult | None]:
-        """Invokes `FieldExtractor`, honoring `on_extractor_error`."""
+        """Invokes `FieldExtractor`, enforcing deadlines and `on_extractor_error`."""
+        error: FieldExtractionError | None = None
+        extraction: Any = None
         try:
-            extraction = await self._extractor.extract(
+            coro = self._extractor.extract(
                 cleaned_prose,
                 template.fields,
                 timeout_seconds=timeout_seconds,
             )
-        except (FieldExtractionError, TimeoutError) as exc:
+            if timeout_seconds is not None:
+                extraction = await asyncio.wait_for(coro, timeout=timeout_seconds)
+            else:
+                extraction = await coro
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError as exc:
+            error = FieldExtractionError(
+                f"Field extractor timed out after {timeout_seconds}s.",
+                code="FIELD_EXTRACTION_TIMEOUT",
+            )
+            error.__cause__ = exc
+        except FieldExtractionError as exc:
+            error = exc
+        except Exception as exc:
+            error = FieldExtractionError(f"Field extractor failed: {exc}")
+            error.__cause__ = exc
+
+        if error is None and (
+            not isinstance(extraction, ExtractionResult)
+            or not isinstance(extraction.fields, Mapping)
+        ):
+            error = FieldExtractionError(
+                "Field extractor must return an ExtractionResult with a fields"
+                f" mapping, got {type(extraction).__name__}."
+            )
+
+        if error is not None:
             if self._on_extractor_error == "abstain":
                 return None, ProseUpgradeResult(
                     template_id=template.id,
                     abstained=True,
-                    reason=f"extractor failed: {exc}",
+                    reason=f"extractor failed: {error}",
                     gate_probability=gate_prob,
                     template_confidence=tmpl_prob,
                     decision_calls=1,
                 )
-            if isinstance(exc, FieldExtractionError):
-                raise
-            raise FieldExtractionError(f"Field extractor failed: {exc}") from exc
+            raise error
         return extraction, None
 
     def _validate_and_redact_fields(

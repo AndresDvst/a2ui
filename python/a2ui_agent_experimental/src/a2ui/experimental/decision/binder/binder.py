@@ -54,11 +54,11 @@ from a2ui.utils import (
     seed_surface_catalogs,
 )
 
-from .._internal import _validate_unit_interval
+from .._internal import _compose_secret_filter, _validate_unit_interval
 from .._types import AgentToRendererMessage
 from .._warnings import experimental
 
-from ._prompt import BindingState, StateFormatter, format_binding_state
+from ._prompt import BindingState, StateFormatter, _format_binding_state
 from ._slots import build_slot_question, decode_slot_answer, slot_question_id
 from ._targets import (
     SurfaceTemplate,
@@ -76,6 +76,7 @@ DEFAULT_BOOLEAN_THRESHOLD = 0.5
 DEFAULT_ARRAY_WRAPPER_KEY = "items"
 _DEFAULT_MACRO_CATALOG_ID = "https://a2ui.org/catalogs/macros"
 _SELECT_TARGET_ID = "select:target"
+_UNSET: Any = object()
 
 
 class PointerInspector(Protocol):
@@ -283,13 +284,13 @@ class ToolPointerBinder:
         component_targets: Sequence[ComponentKey | str] | None = None,
         template_catalogs: Collection[str] = (),
         config: BinderConfig | None = None,
-        min_confidence: float = DEFAULT_MIN_CONFIDENCE,
-        max_pairs: int = DEFAULT_MAX_PAIRS,
-        boolean_threshold: float = DEFAULT_BOOLEAN_THRESHOLD,
-        array_wrapper_key: str = DEFAULT_ARRAY_WRAPPER_KEY,
-        state_formatter: StateFormatter | None = None,
-        pointer_inspector: PointerInspector | None = None,
-        is_secret: Callable[[PointerSummary], bool] | None = None,
+        min_confidence: float = _UNSET,
+        max_pairs: int = _UNSET,
+        boolean_threshold: float = _UNSET,
+        array_wrapper_key: str = _UNSET,
+        state_formatter: StateFormatter | None = _UNSET,
+        pointer_inspector: PointerInspector | None = _UNSET,
+        is_secret: Callable[[PointerSummary], bool] | None = _UNSET,
     ) -> None:
         """Initializes a `ToolPointerBinder` and validates registered targets.
 
@@ -348,17 +349,48 @@ class ToolPointerBinder:
             raise TypeError("ToolPointerBinder requires a callable DecisionModel.")
         if not transport_catalogs:
             raise ValueError("transport_catalogs must be non-empty.")
+        individual_kwargs = {
+            "min_confidence": min_confidence,
+            "max_pairs": max_pairs,
+            "boolean_threshold": boolean_threshold,
+            "array_wrapper_key": array_wrapper_key,
+            "state_formatter": state_formatter,
+            "pointer_inspector": pointer_inspector,
+            "is_secret": is_secret,
+        }
+        explicit_kwargs = [k for k, v in individual_kwargs.items() if v is not _UNSET]
+        if config is not None and explicit_kwargs:
+            raise ValueError(
+                "Pass either config or individual tuning keyword arguments, not"
+                f" both (got config alongside {', '.join(explicit_kwargs)})."
+            )
         resolved_config = (
             config
             if config is not None
             else BinderConfig(
-                min_confidence=min_confidence,
-                max_pairs=max_pairs,
-                boolean_threshold=boolean_threshold,
-                array_wrapper_key=array_wrapper_key,
-                state_formatter=state_formatter,
-                pointer_inspector=pointer_inspector,
-                is_secret=is_secret,
+                min_confidence=(
+                    DEFAULT_MIN_CONFIDENCE
+                    if min_confidence is _UNSET
+                    else min_confidence
+                ),
+                max_pairs=DEFAULT_MAX_PAIRS if max_pairs is _UNSET else max_pairs,
+                boolean_threshold=(
+                    DEFAULT_BOOLEAN_THRESHOLD
+                    if boolean_threshold is _UNSET
+                    else boolean_threshold
+                ),
+                array_wrapper_key=(
+                    DEFAULT_ARRAY_WRAPPER_KEY
+                    if array_wrapper_key is _UNSET
+                    else array_wrapper_key
+                ),
+                state_formatter=(
+                    None if state_formatter is _UNSET else state_formatter
+                ),
+                pointer_inspector=(
+                    None if pointer_inspector is _UNSET else pointer_inspector
+                ),
+                is_secret=None if is_secret is _UNSET else is_secret,
             )
         )
         if isinstance(template_catalogs, (str, bytes)):
@@ -386,9 +418,9 @@ class ToolPointerBinder:
         self._max_pairs = resolved_config.max_pairs
         self._boolean_threshold = resolved_config.boolean_threshold
         self._array_wrapper_key = resolved_config.array_wrapper_key
-        self._state_formatter = resolved_config.state_formatter or format_binding_state
+        self._state_formatter = resolved_config.state_formatter or _format_binding_state
         self._pointer_inspector = resolved_config.pointer_inspector
-        self._is_secret = resolved_config.is_secret
+        self._is_secret = _compose_secret_filter(resolved_config.is_secret)
 
         transport_ids = {c.catalog_id for c in self._transport_catalogs}
         unknown_template_catalogs = sorted(set(template_catalogs) - transport_ids)
@@ -1178,6 +1210,18 @@ class ToolPointerBinder:
             raw_messages = self._build_component_messages(
                 target, bound_props, data_model, surface_id
             )
+
+        if (
+            renderer_state is not None
+            and renderer_state.get_surface(surface_id) is not None
+            and any(
+                getattr(m, "create_surface", None) is not None for m in raw_messages
+            )
+        ):
+            delete_msg = to_message_models(
+                [{"version": "1.0", "deleteSurface": {"surfaceId": surface_id}}]
+            )[0]
+            raw_messages = [delete_msg, *raw_messages]
 
         seeded = seed_surface_catalogs(
             raw_messages,

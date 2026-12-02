@@ -57,8 +57,8 @@ class FieldExtractor(Protocol):
         ...
 
 
-def build_extraction_json_schema(fields: Sequence[TypedFieldSpec]) -> dict[str, Any]:
-    """Builds a JSON Schema object describing per-field extraction outputs."""
+def _build_extraction_json_schema(fields: Sequence[TypedFieldSpec]) -> dict[str, Any]:
+    """Internal undecorated implementation of `build_extraction_json_schema`."""
     props: dict[str, Any] = {}
     for spec in fields:
         if spec.field_type is FieldType.NUMBER:
@@ -99,8 +99,8 @@ def build_extraction_json_schema(fields: Sequence[TypedFieldSpec]) -> dict[str, 
     }
 
 
-def build_extraction_prompt(text: str, fields: Sequence[TypedFieldSpec]) -> str:
-    """Formats a grounded extraction prompt for structured-JSON LLM callers."""
+def _build_extraction_prompt(text: str, fields: Sequence[TypedFieldSpec]) -> str:
+    """Internal undecorated implementation of `build_extraction_prompt`."""
     lines = [
         "Extract ONLY values explicitly stated in the text below.",
         "Never guess or infer missing values.",
@@ -122,6 +122,18 @@ def build_extraction_prompt(text: str, fields: Sequence[TypedFieldSpec]) -> str:
         )
     lines.extend(["", "Text:", text])
     return "\n".join(lines)
+
+
+@experimental
+def build_extraction_json_schema(fields: Sequence[TypedFieldSpec]) -> dict[str, Any]:
+    """Builds a JSON Schema object describing per-field extraction outputs."""
+    return _build_extraction_json_schema(fields)
+
+
+@experimental
+def build_extraction_prompt(text: str, fields: Sequence[TypedFieldSpec]) -> str:
+    """Formats a grounded extraction prompt for structured-JSON LLM callers."""
+    return _build_extraction_prompt(text, fields)
 
 
 def _coerce_finite_score(
@@ -257,8 +269,8 @@ class StructuredOutputExtractor:
         *,
         timeout_seconds: float | None = None,
     ) -> ExtractionResult:
-        schema = build_extraction_json_schema(fields)
-        prompt = build_extraction_prompt(text, fields)
+        schema = _build_extraction_json_schema(fields)
+        prompt = _build_extraction_prompt(text, fields)
         start = time.perf_counter()
         try:
             coro = self._json_caller(prompt, schema, timeout_seconds)
