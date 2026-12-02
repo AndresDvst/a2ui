@@ -1,5 +1,11 @@
 ## Unreleased
 
+- Route `A2uiPartConverter` through `A2uiRequestProcessor.parse_response` and
+  `SendA2uiToClientToolset` through `A2uiRequestProcessor.aparse_response`
+  (with `assume_unknown_surfaces` in stateless mode) so sync and `async def`
+  macros and transformer pipelines work end-to-end across tool-based, text-based,
+  and streaming ADK/A2A agents, surfacing `on_error="raise"` macro failures to
+  the model for self-correction.
 - `A2uiEventConverter`, `A2uiSubagentMap`, `a2ui_rpc_callback` and
   `a2ui_rpc_interceptor` work with `a2a-sdk` 1.x as well as 0.3. The `a2a`
   extra now needs `a2ui-a2a>0.4.0`; with `a2a-sdk` 1.x, use

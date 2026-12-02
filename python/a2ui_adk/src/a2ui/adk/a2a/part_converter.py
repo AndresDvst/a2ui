@@ -124,7 +124,7 @@ class A2uiPartConverter:
                 if isinstance(result, str) and self._parser.has_format_content(result):
                     return parse_content_to_parts(
                         result,
-                        parser=self._parser,
+                        parser=self._processor,
                         fallback_text=self._fallback_text,
                         state=self._state,
                     )
@@ -140,7 +140,7 @@ class A2uiPartConverter:
             if self._parser.has_format_content(text):
                 return parse_content_to_parts(
                     text,
-                    parser=self._parser,
+                    parser=self._processor,
                     fallback_text=self._fallback_text,
                     state=self._state,
                 )

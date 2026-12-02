@@ -170,7 +170,7 @@ def _run_execute_tool(test_case: dict[str, Any]) -> None:
     tool_context_mock.state = {}
     tool_context_mock.actions = MagicMock(skip_summarization=False)
 
-    with patch("a2ui.adk.send_a2ui_to_client_toolset.validate_payload"):
+    with patch("a2ui.utils.renderer_state.RendererState.check_topology"):
         result = asyncio.run(
             tool.run_async(args=tool_args, tool_context=tool_context_mock)
         )

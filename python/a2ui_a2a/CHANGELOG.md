@@ -1,5 +1,10 @@
 ## Unreleased
 
+- Update `parse_content_to_parts` to accept `A2uiRequestProcessor` alongside
+  `Parser` (running configured transformer pipelines such as `MacroExpander`),
+  add `aparse_content_to_parts` for `async def` transformers/macros, and update
+  `stream_response_to_parts` to accept `AsyncResponseStream` from
+  `A2uiRequestProcessor.aopen_stream()`.
 - Add `a2a-sdk` 1.x support alongside 0.3 (`a2a-sdk>=0.3.0,<2`). Add
   `get_a2ui_data`, which returns a part's A2UI message as a dict, and update
   `get_a2ui_datapart`, `get_a2ui_messages`, `renderer_capabilities_from_message`
