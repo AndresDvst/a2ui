@@ -471,7 +471,9 @@ def _map_type_hint_to_schema(
         val_args = [a for a in non_none_args if not _is_expr_type(a)]
         val_set = set(val_args)
 
-        if expr_args and val_args:
+        has_db = any(_is_type_from(a, _DATA_BINDING_TYPES) for a in expr_args)
+        has_fc = any(_is_type_from(a, _FUNCTION_CALL_TYPES) for a in expr_args)
+        if has_db and has_fc and val_args:
             if val_set == {str}:
                 schema = {"$ref": f"{ref_prefix}DynamicString"}
                 if param_desc:
@@ -492,14 +494,6 @@ def _map_type_hint_to_schema(
                 if param_desc:
                     schema["description"] = param_desc
                 return schema
-            if all(
-                _is_child_list_slot_type(a) or _is_single_child_slot_type(a)
-                for a in val_args
-            ) and any(_is_child_list_slot_type(a) for a in val_args):
-                schema = {"$ref": f"{ref_prefix}ChildList"}
-                if param_desc:
-                    schema["description"] = param_desc
-                return schema
             if len(val_args) == 1 and get_origin(val_args[0]) in (
                 list,
                 Sequence,
@@ -513,11 +507,6 @@ def _map_type_hint_to_schema(
                     if param_desc:
                         schema["description"] = param_desc
                     return schema
-            if all(_is_single_child_slot_type(a) for a in val_args):
-                schema = {"$ref": f"{ref_prefix}{child_ref_name}"}
-                if param_desc:
-                    schema["description"] = param_desc
-                return schema
 
         if all(
             _is_child_list_slot_type(a) or _is_single_child_slot_type(a)
@@ -548,12 +537,19 @@ def _map_type_hint_to_schema(
             schema["description"] = param_desc
         return schema
 
-    # Literal strings or numbers
+    # Literal strings, booleans, or numbers
     if origin is Literal:
         literal_vals = list(args)
-        if all(isinstance(v, str) for v in literal_vals):
+        if all(isinstance(v, bool) for v in literal_vals):
+            schema = {"type": "boolean", "enum": literal_vals}
+        elif all(isinstance(v, str) for v in literal_vals):
             schema = {"type": "string", "enum": literal_vals}
-        elif all(isinstance(v, (int, float)) for v in literal_vals):
+        elif all(isinstance(v, int) and not isinstance(v, bool) for v in literal_vals):
+            schema = {"type": "integer", "enum": literal_vals}
+        elif all(
+            isinstance(v, (int, float)) and not isinstance(v, bool)
+            for v in literal_vals
+        ):
             schema = {"type": "number", "enum": literal_vals}
         else:
             schema = {"enum": literal_vals}
@@ -563,10 +559,22 @@ def _map_type_hint_to_schema(
 
     # Enum subclasses
     if isinstance(t, type) and issubclass(t, Enum):
-        enum_schema: dict[str, Any] = {
-            "type": "string",
-            "enum": [e.value for e in t],
-        }
+        enum_vals = [e.value for e in t]
+        enum_schema: dict[str, Any]
+        if enum_vals and all(isinstance(v, bool) for v in enum_vals):
+            enum_schema = {"type": "boolean", "enum": enum_vals}
+        elif enum_vals and all(isinstance(v, str) for v in enum_vals):
+            enum_schema = {"type": "string", "enum": enum_vals}
+        elif enum_vals and all(
+            isinstance(v, int) and not isinstance(v, bool) for v in enum_vals
+        ):
+            enum_schema = {"type": "integer", "enum": enum_vals}
+        elif enum_vals and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) for v in enum_vals
+        ):
+            enum_schema = {"type": "number", "enum": enum_vals}
+        else:
+            enum_schema = {"enum": enum_vals}
         if param_desc:
             enum_schema["description"] = param_desc
         return enum_schema
@@ -931,9 +939,9 @@ def macro(
             type_hint = hints.get(p_name, Any)
             is_req = param.default is inspect.Parameter.empty
             param_desc = (
-                param_docs.get(p_name)
+                _extract_annotated_description(type_hint)
+                or param_docs.get(p_name)
                 or param_docs.get(p_name.lower())
-                or _extract_annotated_description(type_hint)
             )
             params[p_name] = _MacroParameter(
                 name=p_name,

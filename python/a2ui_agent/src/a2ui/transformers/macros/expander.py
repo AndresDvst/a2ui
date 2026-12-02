@@ -34,8 +34,10 @@ from a2ui.core import (
     Catalog,
     CatalogApi,
 )
+from a2ui.core.catalog import is_system_function_name
 from a2ui.core.schema import AgentToRendererMessage, ProtocolVersion
 from a2ui.inference_formats._shared.schema_helper import CatalogSchemaHelper
+from a2ui.parser import to_message_dicts
 from a2ui.transformers.macros.macro import (
     MacroVersionFamily,
     _MacroMetadata,
@@ -90,6 +92,8 @@ def _apply_envelope_fields(
     expanded_macro: list[dict[str, Any]],
     instance_id: str | None,
     protocol_version: str | None = None,
+    root_is_checkable: bool | None = None,
+    macro_name: str | None = None,
 ) -> None:
     """Propagates root envelope fields from a macro instance onto its expanded root.
 
@@ -126,6 +130,13 @@ def _apply_envelope_fields(
 
     checks = read("checks")
     if checks is not None:
+        if root_is_checkable is False:
+            root_name = root_comp.get("component")
+            label = macro_name or comp.get("component")
+            raise A2uiValidationError(
+                f"Macro {label!r} expanded to non-checkable root component"
+                f" {root_name!r}, which does not accept checks."
+            )
         checks_key = envelope_key("checks", is_v1_0)
         checks_copy = copy.deepcopy(checks)
         if isinstance(root_comp.get(checks_key), list) and isinstance(
@@ -219,7 +230,7 @@ class MacroExpander:
         catalog_id: str | None = None,
         base_catalogs: Sequence[CatalogApi] | None = None,
         protocol_version: str | ProtocolVersion | None = None,
-        on_error: Literal["passthrough", "raise"] = "passthrough",
+        on_error: Literal["passthrough", "raise"] = "raise",
     ):
         """Initializes the macro expander.
 
@@ -246,9 +257,9 @@ class MacroExpander:
             protocol_version: Optional protocol version (e.g. ``"1.0"`` or ``"0.9.1"``)
                 constraining this expander to a single A2UI protocol family.
             on_error: Error handling policy when expanding a macro fails at runtime:
-                ``"passthrough"`` (default) logs the error and retains the unexpanded
-                component; ``"raise"`` raises ``A2uiValidationError`` so agent retry
-                loops can surface and self-correct the error.
+                ``"raise"`` (default) raises ``A2uiValidationError`` so agent retry
+                loops can surface and self-correct the error; ``"passthrough"`` logs
+                the error and retains the unexpanded component.
         """
         if on_error not in ("passthrough", "raise"):
             raise ValueError(
@@ -257,17 +268,27 @@ class MacroExpander:
             )
         self.on_error: Literal["passthrough", "raise"] = on_error
         self.macros: list[_MacroMetadata] = []
+        seen_names: set[str] = set()
         if macros:
             for m in macros:
                 if isinstance(m, _MacroMetadata):
-                    self.macros.append(m)
+                    meta = m
                 elif hasattr(m, "__a2ui_macro__"):
-                    self.macros.append(getattr(m, "__a2ui_macro__"))
+                    meta = getattr(m, "__a2ui_macro__")
                 elif callable(m):
                     m_name = getattr(m, "__name__", type(m).__name__)
                     raise ValueError(
                         f"Callable '{m_name}' is not decorated with @macro."
                     )
+                else:
+                    continue
+                if meta.name in seen_names:
+                    raise A2uiValidationError(
+                        f"Duplicate macro name {meta.name!r} registered in"
+                        " MacroExpander."
+                    )
+                seen_names.add(meta.name)
+                self.macros.append(meta)
 
         explicit_version_str = (
             to_version_number(protocol_version)
@@ -301,10 +322,12 @@ class MacroExpander:
         )
         self.catalog_id: str | None = catalog_id
         self._catalog_base_components: dict[str, set[str]] = {}
+        self._catalog_base_functions: dict[str, set[str]] = {}
         self._catalog_helpers: dict[str, CatalogSchemaHelper] = {}
         self._registered_base_catalog_ids: list[str] = []
         if catalog_id is not None:
             self._catalog_base_components[catalog_id] = set()
+            self._catalog_base_functions[catalog_id] = set()
         if base_catalogs:
             for catalog in base_catalogs:
                 self.register_catalog(catalog)
@@ -315,14 +338,73 @@ class MacroExpander:
         """Returns the catalog ID used for standalone sidecar macro schemas."""
         return self.catalog_id or _DEFAULT_MACRO_CATALOG_ID
 
+    @property
+    def macro_names(self) -> tuple[str, ...]:
+        """Returns the registered macro names in registration order."""
+        return tuple(m.name for m in self.macros)
+
+    def has_macro(self, name: str) -> bool:
+        """Returns whether a macro with ``name`` is registered on this expander."""
+        return self.processor.has_macro(name)
+
+    def expand_macro(
+        self,
+        name: str,
+        args: Mapping[str, Any],
+        *,
+        instance_id: str | None = None,
+        protocol_version: str | ProtocolVersion | None = None,
+    ) -> list[dict[str, Any]]:
+        """Expands a single registered synchronous macro into flat component dicts."""
+        ver_str = (
+            to_version_number(protocol_version)
+            if protocol_version is not None
+            else self._explicit_protocol_version
+        )
+        return self.processor.expand(
+            name,
+            dict(args),
+            instance_id=instance_id,
+            protocol_version=ver_str,
+        )
+
+    async def aexpand_macro(
+        self,
+        name: str,
+        args: Mapping[str, Any],
+        *,
+        instance_id: str | None = None,
+        protocol_version: str | ProtocolVersion | None = None,
+    ) -> list[dict[str, Any]]:
+        """Expands a single registered sync or async macro into flat component dicts."""
+        ver_str = (
+            to_version_number(protocol_version)
+            if protocol_version is not None
+            else self._explicit_protocol_version
+        )
+        return await self.processor._aexpand(
+            name,
+            dict(args),
+            instance_id=instance_id,
+            protocol_version=ver_str,
+        )
+
     def _register_base_components(self, catalog: CatalogApi) -> None:
-        """Records a transport catalog's primitive component names without mutating protocol version state."""
+        """Records a transport catalog's primitive component and function names."""
         if not catalog.catalog_id:
             return
         schema = catalog.to_json()
         comps_map = schema.get(CATALOG_COMPONENTS_KEY, {})
         if isinstance(comps_map, Mapping):
             self._catalog_base_components[catalog.catalog_id] = set(comps_map.keys())
+            funcs_map = schema.get("functions", {})
+            fn_names: set[str] = (
+                set(funcs_map.keys()) if isinstance(funcs_map, Mapping) else set()
+            )
+            cat_funcs = getattr(catalog, "functions", None)
+            if isinstance(cat_funcs, Mapping):
+                fn_names.update(cat_funcs.keys())
+            self._catalog_base_functions[catalog.catalog_id] = fn_names
             try:
                 self._catalog_helpers[catalog.catalog_id] = CatalogSchemaHelper(catalog)
             except Exception:
@@ -608,13 +690,91 @@ class MacroExpander:
             return norm_cid, None
         return norm_cid, norm_cid
 
+    def _stamp_nested_function_calls(
+        self,
+        val: Any,
+        *,
+        ctx: _ExpansionContext,
+        comp_name: str,
+        comp_id: Any,
+        custom_props: frozenset[str],
+        is_root: bool = False,
+    ) -> None:
+        """Recursively stamps unique owning ``catalogId``s onto unannotated v1.0 ``@call`` dicts."""
+        if isinstance(val, dict):
+            fn_name = val.get("@call")
+            if (
+                not is_root
+                and isinstance(fn_name, str)
+                and fn_name
+                and not is_system_function_name(fn_name)
+                and not val.get("catalogId")
+            ):
+                fn_owners = [
+                    cid
+                    for cid in self._registered_base_catalog_ids
+                    if fn_name in self._catalog_base_functions.get(cid, set())
+                ]
+                needs_catalog_id = ctx.transport_surface_catalog_id is None or (
+                    ctx.transport_surface_catalog_id
+                    in self._registered_base_catalog_ids
+                    and fn_name
+                    not in self._catalog_base_functions.get(
+                        ctx.transport_surface_catalog_id, set()
+                    )
+                )
+                if needs_catalog_id:
+                    if len(fn_owners) == 1:
+                        val["catalogId"] = fn_owners[0]
+                    elif len(fn_owners) > 1:
+                        raise A2uiCatalogError(
+                            f"Function call {fn_name!r} in expanded component"
+                            f" {comp_name!r} (id={comp_id!r}) has no catalogId"
+                            f" on surface {ctx.surface_id!r} and is defined in"
+                            f" multiple base catalogs: {fn_owners}. Set"
+                            " catalog_id explicitly on the FunctionCall."
+                        )
+                    else:
+                        raise A2uiCatalogError(
+                            f"Function call {fn_name!r} in expanded component"
+                            f" {comp_name!r} (id={comp_id!r}) has no catalogId"
+                            f" on surface {ctx.surface_id!r} and is not found"
+                            " in any registered base catalog:"
+                            f" {self._registered_base_catalog_ids}."
+                        )
+
+            for k, child_val in val.items():
+                if is_root:
+                    if k in ("id", "component", "@catalogId", "@metadata"):
+                        continue
+                    if k == "catalogId" and "catalogId" not in custom_props:
+                        continue
+                    if k == "metadata" and "metadata" not in custom_props:
+                        continue
+                self._stamp_nested_function_calls(
+                    child_val,
+                    ctx=ctx,
+                    comp_name=comp_name,
+                    comp_id=comp_id,
+                    custom_props=custom_props,
+                )
+        elif isinstance(val, list):
+            for item in val:
+                self._stamp_nested_function_calls(
+                    item,
+                    ctx=ctx,
+                    comp_name=comp_name,
+                    comp_id=comp_id,
+                    custom_props=custom_props,
+                )
+
     def _stamp_lowered_primitives(
         self,
         primitives: list[dict[str, Any]],
         *,
         ctx: _ExpansionContext,
     ) -> None:
-        """Stamps unique owning ``catalogId``s from ``base_catalogs`` onto unannotated lowered v1.0 primitives."""
+        """Stamps unique owning ``catalogId``s from ``base_catalogs`` onto unannotated lowered v1.0 primitives and function calls."""
         if (
             not ctx.is_v1_0
             or not ctx.surface_known
@@ -644,13 +804,20 @@ class MacroExpander:
                 if p_name in self._catalog_base_components.get(cid, set())
             ]
             custom_props: frozenset[str] = frozenset()
-            if owners and all(
-                cid in self._catalog_helpers
-                and "catalogId"
-                in self._catalog_helpers[cid].get_custom_envelope_properties(p_name)
-                for cid in owners
-            ):
-                custom_props = frozenset({"catalogId"})
+            if owners:
+                custom_set: set[str] = set()
+                for env_name in ("catalogId", "metadata"):
+                    if all(
+                        cid in self._catalog_helpers
+                        and env_name
+                        in self._catalog_helpers[cid].get_custom_envelope_properties(
+                            p_name
+                        )
+                        for cid in owners
+                    ):
+                        custom_set.add(env_name)
+                custom_props = frozenset(custom_set)
+
             if (
                 get_envelope_value(
                     prim,
@@ -658,52 +825,60 @@ class MacroExpander:
                     at_least_v10=True,
                     custom_properties=custom_props,
                 )
-                is not None
+                is None
             ):
-                continue
+                if ctx.transport_surface_catalog_id is None:
+                    if len(owners) == 1:
+                        prim["@catalogId"] = owners[0]
+                    elif len(owners) > 1:
+                        raise A2uiCatalogError(
+                            f"Expanded component {p_name!r} has no catalogId on"
+                            f" defaultless surface {ctx.surface_id!r} and is defined in"
+                            f" multiple base catalogs: {owners}. Set catalog_id"
+                            " explicitly on the builder node."
+                        )
+                    else:
+                        raise A2uiCatalogError(
+                            f"Expanded component {p_name!r} has no catalogId on"
+                            f" defaultless surface {ctx.surface_id!r} and is not found"
+                            " in any registered base catalog:"
+                            f" {self._registered_base_catalog_ids}."
+                        )
+                elif (
+                    ctx.transport_surface_catalog_id
+                    in self._registered_base_catalog_ids
+                    and p_name
+                    not in self._catalog_base_components.get(
+                        ctx.transport_surface_catalog_id, set()
+                    )
+                ):
+                    if len(owners) == 1:
+                        prim["@catalogId"] = owners[0]
+                    elif len(owners) > 1:
+                        raise A2uiCatalogError(
+                            f"Expanded component {p_name!r} has no catalogId on surface"
+                            f" {ctx.surface_id!r} (default"
+                            f" {ctx.transport_surface_catalog_id!r})"
+                            f" and is defined in multiple base catalogs: {owners}. Set"
+                            " catalog_id explicitly on the builder node."
+                        )
+                    else:
+                        raise A2uiCatalogError(
+                            f"Expanded component {p_name!r} has no catalogId on surface"
+                            f" {ctx.surface_id!r} (default"
+                            f" {ctx.transport_surface_catalog_id!r})"
+                            " and is not found in any registered base catalog:"
+                            f" {self._registered_base_catalog_ids}."
+                        )
 
-            if ctx.transport_surface_catalog_id is None:
-                if len(owners) == 1:
-                    prim["@catalogId"] = owners[0]
-                elif len(owners) > 1:
-                    raise A2uiCatalogError(
-                        f"Expanded component {p_name!r} has no catalogId on"
-                        f" defaultless surface {ctx.surface_id!r} and is defined in"
-                        f" multiple base catalogs: {owners}. Set catalog_id"
-                        " explicitly on the builder node."
-                    )
-                else:
-                    raise A2uiCatalogError(
-                        f"Expanded component {p_name!r} has no catalogId on"
-                        f" defaultless surface {ctx.surface_id!r} and is not found in"
-                        " any registered base catalog:"
-                        f" {self._registered_base_catalog_ids}."
-                    )
-            elif (
-                ctx.transport_surface_catalog_id in self._registered_base_catalog_ids
-                and p_name
-                not in self._catalog_base_components.get(
-                    ctx.transport_surface_catalog_id, set()
-                )
-            ):
-                if len(owners) == 1:
-                    prim["@catalogId"] = owners[0]
-                elif len(owners) > 1:
-                    raise A2uiCatalogError(
-                        f"Expanded component {p_name!r} has no catalogId on surface"
-                        f" {ctx.surface_id!r} (default"
-                        f" {ctx.transport_surface_catalog_id!r})"
-                        f" and is defined in multiple base catalogs: {owners}. Set"
-                        " catalog_id explicitly on the builder node."
-                    )
-                else:
-                    raise A2uiCatalogError(
-                        f"Expanded component {p_name!r} has no catalogId on surface"
-                        f" {ctx.surface_id!r} (default"
-                        f" {ctx.transport_surface_catalog_id!r})"
-                        " and is not found in any registered base catalog:"
-                        f" {self._registered_base_catalog_ids}."
-                    )
+            self._stamp_nested_function_calls(
+                prim,
+                ctx=ctx,
+                comp_name=p_name,
+                comp_id=prim.get("id"),
+                custom_props=custom_props,
+                is_root=True,
+            )
 
     @staticmethod
     def _record_surface_catalog(
@@ -770,7 +945,7 @@ class MacroExpander:
         lifecycle_ops: list[tuple[Literal["set", "delete"], str, str | None]] | None,
     ) -> tuple[dict[str, Any], list[_PreparedMessageBody]] | None:
         """Validates message version, updates staged surface state, and extracts bodies to expand."""
-        msg_dict: dict[str, Any] = msg.model_dump(by_alias=True, exclude_none=True)
+        msg_dict: dict[str, Any] = to_message_dicts(msg)[0]
         raw_version = msg_dict.get("version")
         protocol_version = (
             to_version_number(raw_version) if isinstance(raw_version, str) else None
@@ -1106,7 +1281,8 @@ class MacroExpander:
                     elif c_name in self._catalog_base_components.get(
                         effective_catalog_id, set()
                     ) and (
-                        self.passthrough_components is None
+                        depth > 0
+                        or self.passthrough_components is None
                         or c_name in self.passthrough_components
                     ):
                         meta = None
@@ -1175,6 +1351,56 @@ class MacroExpander:
         logger.error("Failed to expand macro %r: %s", inv.name, exc, exc_info=True)
         return [comp]
 
+    def _root_is_checkable(
+        self,
+        expanded_macro: list[dict[str, Any]],
+        *,
+        instance_id: str | None,
+        ctx: _ExpansionContext,
+    ) -> bool | None:
+        """Returns whether the expanded root component accepts checks according to registered base catalogs."""
+        if not expanded_macro or not self._registered_base_catalog_ids:
+            return None
+        root_comp = expanded_macro[-1]
+        if instance_id is not None:
+            for item in reversed(expanded_macro):
+                if item.get("id") == instance_id:
+                    root_comp = item
+                    break
+        root_name = root_comp.get("component")
+        if not isinstance(root_name, str):
+            return None
+        explicit_cid = get_envelope_value(
+            root_comp, "catalogId", at_least_v10=ctx.is_v1_0
+        )
+        matching_cids: list[str]
+        if isinstance(explicit_cid, str) and explicit_cid in self._catalog_helpers:
+            matching_cids = (
+                [explicit_cid]
+                if root_name in self._catalog_base_components.get(explicit_cid, set())
+                else []
+            )
+        elif (
+            ctx.transport_surface_catalog_id in self._catalog_helpers
+            and root_name
+            in self._catalog_base_components.get(
+                ctx.transport_surface_catalog_id, set()
+            )
+        ):
+            matching_cids = [ctx.transport_surface_catalog_id]
+        else:
+            matching_cids = [
+                cid
+                for cid in self._registered_base_catalog_ids
+                if cid in self._catalog_helpers
+                and root_name in self._catalog_base_components.get(cid, set())
+            ]
+        if not matching_cids:
+            return None
+        return any(
+            self._catalog_helpers[cid].is_checkable(root_name) for cid in matching_cids
+        )
+
     def _expand_component_list(
         self,
         components: list[dict[str, Any]],
@@ -1223,6 +1449,10 @@ class MacroExpander:
                     expanded_macro=expanded_macro,
                     instance_id=inv.instance_id,
                     protocol_version=ctx.protocol_version,
+                    root_is_checkable=self._root_is_checkable(
+                        expanded_macro, instance_id=inv.instance_id, ctx=ctx
+                    ),
+                    macro_name=inv.name,
                 )
                 expanded_sub = self._expand_component_list(
                     expanded_macro,
@@ -1303,6 +1533,10 @@ class MacroExpander:
                     expanded_macro=expanded_macro,
                     instance_id=inv.instance_id,
                     protocol_version=ctx.protocol_version,
+                    root_is_checkable=self._root_is_checkable(
+                        expanded_macro, instance_id=inv.instance_id, ctx=ctx
+                    ),
+                    macro_name=inv.name,
                 )
                 expanded_sub = await self._aexpand_component_list(
                     expanded_macro,

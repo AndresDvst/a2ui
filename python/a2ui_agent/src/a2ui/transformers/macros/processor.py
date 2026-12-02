@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence as AbcSequence
+from enum import Enum
 import inspect
 import types
 from typing import (
@@ -241,6 +242,64 @@ def _structured_model_branches(t: Any) -> list[type[BaseModel]]:
     ):
         return [t]
     return []
+
+
+def _enum_branches(t: Any) -> list[type[Enum]]:
+    """Returns ``Enum`` subclasses present directly or inside a union annotation."""
+    t = _unwrap_annotated(t)
+    origin = get_origin(t)
+    if origin in (Union, types.UnionType):
+        out: list[type[Enum]] = []
+        for branch in get_args(t):
+            if branch is not type(None):
+                out.extend(_enum_branches(branch))
+        return out
+    if isinstance(t, type) and issubclass(t, Enum):
+        return [t]
+    return []
+
+
+def _union_permits_raw_value(t: Any, value: Any) -> bool:
+    """Returns True if a non-Enum branch in ``t`` directly accepts ``value``."""
+    t = _unwrap_annotated(t)
+    if t is Any or t is object:
+        return True
+    origin = get_origin(t)
+    if origin in (Union, types.UnionType):
+        return any(
+            _union_permits_raw_value(b, value)
+            for b in get_args(t)
+            if b is not type(None)
+        )
+    if isinstance(t, type) and issubclass(t, Enum):
+        return False
+    if isinstance(value, bool):
+        return t is bool
+    if isinstance(value, int):
+        return t in (int, float)
+    if isinstance(value, float):
+        return t is float
+    if isinstance(value, str):
+        return t is str
+    return False
+
+
+def _coerce_enum_value(
+    p_val: Any,
+    enum_branches: Sequence[type[Enum]],
+) -> tuple[bool, Enum | None]:
+    """Attempts to coerce ``p_val`` to one of ``enum_branches``, rejecting bool-as-int."""
+    for enum_cls in enum_branches:
+        if isinstance(p_val, enum_cls):
+            return True, p_val
+        for member in enum_cls:
+            if type(member.value) is bool and not isinstance(p_val, bool):
+                continue
+            if isinstance(p_val, bool) and type(member.value) is not bool:
+                continue
+            if member.value == p_val:
+                return True, member
+    return False, None
 
 
 def _union_permits_arbitrary_dict(t: Any) -> bool:
@@ -483,6 +542,19 @@ def _coerce_value(
             f"Parameter '{param_name}' of macro '{macro_name}' expects {t}, got dict."
         )
 
+    # 12. Coerce Enum parameters from raw wire values back into Enum members
+    if p_val is not None:
+        enum_branches = _enum_branches(raw_t)
+        if enum_branches:
+            matched, enum_val = _coerce_enum_value(p_val, enum_branches)
+            if matched:
+                return enum_val
+            if not _union_permits_raw_value(raw_t, p_val):
+                raise ValueError(
+                    f"Parameter '{param_name}' of macro '{macro_name}' received"
+                    f" invalid enum value {p_val!r}."
+                )
+
     return p_val
 
 
@@ -621,6 +693,12 @@ class _MacroProcessor:
             raise TypeError(
                 f"Macro '{macro_name}' must return a ComponentBuilderNode, got"
                 f" {type(result).__name__}."
+            )
+
+        if isinstance(root_node, ComponentRef):
+            raise TypeError(
+                f"Macro '{macro_name}' cannot return a bare ComponentRef as its"
+                " root component."
             )
 
         node_versions: set[MacroVersionFamily] = set()

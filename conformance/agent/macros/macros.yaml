@@ -1366,9 +1366,10 @@ tests:
           url: "https://a2ui.org"
 
   - id: "33_runtime_failure_and_undeclared_property_fallback"
-    description: "transform_to_transport retains unexpanded components when a macro receives undeclared non-envelope properties, binding dicts for primitive parameters, or raises runtime validation errors, while expanding valid siblings"
+    description: "transform_to_transport with on_error='passthrough' retains unexpanded components when a macro receives undeclared non-envelope properties, binding dicts for primitive parameters, or raises runtime validation errors, while expanding valid siblings"
     surface_id: "conformance"
     envelope_version: "1.0"
+    on_error: "passthrough"
     validation:
       skip_renderer_validation: true
     input:

@@ -1,5 +1,22 @@
 ## Unreleased
 
+- **BREAKING CHANGE**: `MacroExpander` now defaults `on_error` to `"raise"`
+  (raising `A2uiValidationError` on runtime macro expansion failures) instead of
+  `"passthrough"`, rejects duplicate macro names in `__init__`, rejects bare
+  `ComponentRef` macro root returns, and rejects `@checks` envelope propagation
+  onto non-checkable registered base components. Recommended migration: pass
+  `on_error="passthrough"` explicitly if legacy fallback behavior is needed
+  ([#2748](https://github.com/a2ui-project/a2ui/issues/2748)).
+- Fix `MacroExpander` v1.0 runtime bugs: preserve explicit `None` values
+  (`UpdateDataModel(value=None)`, `AgentFunctionResponse(value=None)`) via
+  `to_message_dicts`, recursively stamp owning `catalogId` onto nested v1.0
+  catalog `FunctionCall`s inside lowered primitives (leaving `@`-prefixed system
+  functions unannotated), prevent sibling same-name macros from hijacking
+  explicit base primitives under `passthrough_components=[]`, fix `Literal[bool]`
+  and `Enum`/`IntEnum` schema synthesis and runtime coercion, give `Annotated`
+  descriptions precedence over docstrings, stop over-broadening non-`Dynamic*`
+  unions, and expose public `macro_names`, `has_macro`, `expand_macro`, and
+  `aexpand_macro` helpers on `MacroExpander`.
 - `resolve_catalogs` reads the capabilities of v0.9 and v0.9.1 catalogs from
   the `v0.9.1` entry, falling back to `v0.9` when `v0.9.1` is absent or
   activates no catalog. When a renderer sends both entries, both are validated,

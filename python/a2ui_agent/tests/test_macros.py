@@ -22,7 +22,7 @@ import asyncio
 from collections.abc import Mapping
 import contextvars
 import copy
-from enum import Enum
+from enum import Enum, IntEnum
 import functools
 import gc
 import logging
@@ -56,14 +56,19 @@ from a2ui.core import (
 from a2ui.core.basic_catalog import BasicCatalog
 from a2ui.core.schema.v0_9 import UpdateComponents, UpdateComponentsMessage
 from a2ui.core.schema.v1_0 import (
+    AgentFunctionResponse as AgentFunctionResponseV10,
+    AgentFunctionResponseMessage as AgentFunctionResponseMessageV10,
     CreateSurface as CreateSurfaceV10,
     CreateSurfaceMessage as CreateSurfaceMessageV10,
     DeleteSurface as DeleteSurfaceV10,
     DeleteSurfaceMessage as DeleteSurfaceMessageV10,
     UpdateComponents as UpdateComponentsV10,
     UpdateComponentsMessage as UpdateComponentsMessageV10,
+    UpdateDataModel as UpdateDataModelV10,
+    UpdateDataModelMessage as UpdateDataModelMessageV10,
 )
 from a2ui.inference_formats.express import ExpressFormat
+from a2ui.parser import to_message_dicts
 from a2ui.transformers.macros import MacroExpander, macro
 
 
@@ -429,8 +434,14 @@ def test_envelope_inputs_not_mutated_and_failure_logs_error(caplog):
             components=[{"component": "FailingMacro", "id": "fail_1", "bad_arg": "x"}],
         ),
     )
+    # Default on_error="raise" surfaces expansion failures
+    with pytest.raises(A2uiValidationError, match="Something exploded"):
+        MacroExpander([FailingMacro]).transform_to_transport([fail_msg])
+
     with caplog.at_level(logging.ERROR):
-        result = MacroExpander([FailingMacro]).transform_to_transport([fail_msg])
+        result = MacroExpander(
+            [FailingMacro], on_error="passthrough"
+        ).transform_to_transport([fail_msg])
     assert result[0].update_components.components[0]["component"] == "FailingMacro"
     assert any(
         "Failed to expand macro 'FailingMacro'" in rec.message for rec in caplog.records
@@ -2846,7 +2857,6 @@ async def test_async_macros_v09_v10_multicatalog_envelopes_passthrough_and_expre
                 "component": "AsyncHeroCard",
                 "@catalogId": v10_exp.macro_catalog_id,
                 "@accessibility": {"label": "Good hero"},
-                "@checks": [{"condition": True, "message": "ok"}],
                 "@metadata": {"extensions": {"trace": {"id": 1}}},
                 "name": "Linus",
             },
@@ -2865,7 +2875,6 @@ async def test_async_macros_v09_v10_multicatalog_envelopes_passthrough_and_expre
     assert by_id["good"]["component"] == "Card"
     assert by_id["good"]["@catalogId"] == basic_cat.catalog_id
     assert by_id["good"]["@accessibility"] == {"label": "Good hero"}
-    assert by_id["good"]["@checks"] == [{"condition": True, "message": "ok"}]
     assert by_id["good"]["@metadata"] == {"extensions": {"trace": {"id": 1}}}
     assert by_id["bad"]["component"] == "AsyncHeroCard"
 
@@ -2961,3 +2970,383 @@ async def test_async_macros_edge_cases_slots_bound_method_rollback_and_mixed_pas
         )
     ])
     assert follow[0].update_components.components[0]["component"] == "SyncFail"
+
+
+def test_v10_none_values_preserved_on_update_data_model_and_create_surface():
+    """UpdateDataModel(value=None) key deletion and AgentFunctionResponse(value=None) survive lowering."""
+
+    @macro
+    def SimpleTag(label: str) -> builder_v1_0.Text:
+        return builder_v1_0.Text(text=label)
+
+    basic = BasicCatalog("1.0")
+    exp = MacroExpander([SimpleTag], base_catalogs=[basic])
+
+    cs_msg = CreateSurfaceMessageV10(
+        version="1.0",
+        createSurface=CreateSurfaceV10(
+            surfaceId="main",
+            catalogId=basic.catalog_id,
+            components=[{"id": "root", "component": "SimpleTag", "label": "hi"}],
+            dataModel={"keep": 1, "cleared": None},
+        ),
+    )
+    del_msg = UpdateDataModelMessageV10(
+        version="1.0",
+        updateDataModel=UpdateDataModelV10(
+            surfaceId="main",
+            path="/keep",
+            value=None,
+        ),
+    )
+    fn_resp = AgentFunctionResponseMessageV10(
+        version="1.0",
+        agentFunctionResponse=AgentFunctionResponseV10(
+            functionCallId="call_1",
+            value=None,
+        ),
+    )
+
+    lowered = exp.transform_to_transport([cs_msg, del_msg, fn_resp])
+    assert len(lowered) == 3
+    assert lowered[0].create_surface.data_model == {"keep": 1, "cleared": None}
+    assert lowered[1].update_data_model.value is None
+    assert "value" in lowered[1].update_data_model.model_fields_set
+    assert lowered[2].agent_function_response.value is None
+    assert "value" in lowered[2].agent_function_response.model_fields_set
+
+
+def test_v10_function_call_catalog_id_stamping_and_system_functions():
+    """Nested v1.0 catalog FunctionCalls receive owning catalogId on defaultless surfaces; @index stays unannotated."""
+    basic = BasicCatalog("1.0")
+
+    @macro
+    def LinkAndInput(label: str, url: str) -> builder_v1_0.Column:
+        return builder_v1_0.Column(
+            children=[
+                builder_v1_0.Button(
+                    child=builder_v1_0.Text(text=label),
+                    action=builder_v1_0.Action(
+                        function_call=builder_v1_0.OpenUrl(url=url)
+                    ),
+                ),
+                builder_v1_0.TextField(
+                    label="Email",
+                    value=builder_v1_0.DataBinding(path="/email"),
+                    checks=[
+                        builder_v1_0.CheckRule(
+                            condition=builder_v1_0.And(
+                                values=[
+                                    builder_v1_0.Required(
+                                        value=builder_v1_0.DataBinding(path="/email")
+                                    ),
+                                    builder_v1_0.Regex(
+                                        value=builder_v1_0.DataBinding(path="/email"),
+                                        pattern="@",
+                                    ),
+                                ]
+                            ),
+                            message="Invalid",
+                        )
+                    ],
+                ),
+                builder_v1_0.Text(
+                    text=builder_v1_0.FunctionCall(call="@index"),
+                ),
+            ]
+        )
+
+    exp = MacroExpander([LinkAndInput])
+    inf_catalogs = exp.transform_catalogs([basic])
+    fmt = ExpressFormat(catalogs=inf_catalogs, surface_id="main")
+    parts = fmt.create_parser().parse_response(
+        '<a2ui>\nsurface("main")\nroot = LinkAndInput(label="Docs",'
+        ' url="https://a2ui.org")\n</a2ui>'
+    )
+    assert parts[0].a2ui is not None
+    lowered = exp.transform_to_transport(parts[0].a2ui)
+
+    mp = MessageProcessor(
+        [basic],
+        options=MessageProcessorOptions(validation_config=STRICT_VALIDATION),
+    )
+    mp.process_messages(to_message_dicts(lowered))
+
+    comps = lowered[0].create_surface.components
+    assert comps is not None
+    btn = next(c for c in comps if c["component"] == "Button")
+    assert btn["action"]["functionCall"]["catalogId"] == basic.catalog_id
+    tf = next(c for c in comps if c["component"] == "TextField")
+    and_call = tf["@checks"][0]["condition"]
+    assert and_call["catalogId"] == basic.catalog_id
+    for inner in and_call["args"]["values"]:
+        assert inner["catalogId"] == basic.catalog_id
+    idx_text = next(
+        c
+        for c in comps
+        if c["component"] == "Text"
+        and isinstance(c.get("text"), dict)
+        and c["text"].get("@call") == "@index"
+    )
+    assert "catalogId" not in idx_text["text"]
+
+    # Ambiguous function across two catalogs raises A2uiCatalogError
+    dup_fn_cat = Catalog.from_json(
+        catalog_schema={
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "protocolVersion": "1.0",
+            "catalogId": "https://example.com/dup_fn.json",
+            "components": {},
+            "functions": {
+                "openUrl": {
+                    "returnType": "void",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"url": {"type": "string"}},
+                    },
+                }
+            },
+            "$defs": {"anyComponent": {"not": {}}, "anyFunction": {"not": {}}},
+        },
+        protocol_version="1.0",
+        catalog_id="https://example.com/dup_fn.json",
+    )
+    ambig_exp = MacroExpander([LinkAndInput], base_catalogs=[basic, dup_fn_cat])
+    with pytest.raises(A2uiCatalogError, match="multiple base catalogs"):
+        ambig_exp.transform_to_transport([
+            _v10_create_surface(
+                "s_ambig",
+                None,
+                {
+                    "id": "root",
+                    "component": "LinkAndInput",
+                    "@catalogId": ambig_exp.macro_catalog_id,
+                    "label": "Docs",
+                    "url": "https://a2ui.org",
+                },
+            )
+        ])
+
+
+def test_sibling_macro_does_not_hijack_explicit_base_primitive_under_empty_passthrough():
+    """With passthrough_components=[], a same-name macro does not hijack explicit base primitives at depth > 0."""
+    basic = BasicCatalog("1.0")
+
+    @macro(name="Text")
+    def BrandText(headline: str) -> builder_v1_0.Card:
+        return builder_v1_0.Card(
+            child=builder_v1_0.Text(text=headline, catalog_id=basic.catalog_id)
+        )
+
+    @macro
+    def Banner(headline: str) -> builder_v1_0.Column:
+        return builder_v1_0.Column(
+            children=[builder_v1_0.Text(text=headline, catalog_id=basic.catalog_id)]
+        )
+
+    exp = MacroExpander([BrandText, Banner], passthrough_components=[])
+    exp.transform_catalogs([basic])
+
+    out = exp.transform_to_transport([
+        _v10_create_surface(
+            "main",
+            None,
+            {
+                "id": "root",
+                "component": "Banner",
+                "@catalogId": exp.macro_catalog_id,
+                "headline": "Welcome",
+            },
+        )
+    ])
+    comps = out[0].create_surface.components
+    assert comps is not None
+    assert [c["component"] for c in comps] == ["Text", "Column"]
+    assert comps[0]["text"] == "Welcome"
+    assert comps[0]["@catalogId"] == basic.catalog_id
+
+
+def test_checks_envelope_guard_on_non_checkable_vs_checkable_roots():
+    """@checks merges onto checkable roots (TextField) and fails on non-checkable roots (Card) when base catalog is registered."""
+    basic = BasicCatalog("1.0")
+
+    @macro
+    def NonCheckableBox(title: str) -> builder_v1_0.Card:
+        return builder_v1_0.Card(child=builder_v1_0.Text(text=title))
+
+    @macro
+    def EmailInput(label: str) -> builder_v1_0.TextField:
+        return builder_v1_0.TextField(
+            label=label, value=builder_v1_0.DataBinding(path="/email")
+        )
+
+    exp = MacroExpander([NonCheckableBox, EmailInput], base_catalogs=[basic])
+    rule = {"condition": {"@path": "/ok"}, "message": "Required"}
+
+    with pytest.raises(
+        A2uiValidationError, match="non-checkable root component 'Card'"
+    ):
+        exp.transform_to_transport([
+            _v10_create_surface(
+                "s1",
+                basic.catalog_id,
+                {
+                    "id": "root",
+                    "component": "NonCheckableBox",
+                    "@catalogId": exp.macro_catalog_id,
+                    "@checks": [rule],
+                    "title": "Hi",
+                },
+            )
+        ])
+
+    ok_out = exp.transform_to_transport([
+        _v10_create_surface(
+            "s2",
+            basic.catalog_id,
+            {
+                "id": "root",
+                "component": "EmailInput",
+                "@catalogId": exp.macro_catalog_id,
+                "@checks": [rule],
+                "label": "Email",
+            },
+        )
+    ])
+    comps = ok_out[0].create_surface.components
+    assert comps is not None
+    assert comps[0]["component"] == "TextField"
+    assert comps[0]["@checks"] == [rule]
+
+
+def test_bare_component_ref_return_and_duplicate_macro_names_rejected():
+    """Returning a bare ComponentRef as macro root and registering duplicate macro names both fail loudly."""
+
+    @macro
+    def RefOnly(slot: builder_v1_0.Child) -> builder_v1_0.ComponentBuilderNode:
+        return slot
+
+    exp = MacroExpander([RefOnly])
+    with pytest.raises(A2uiValidationError, match="ComponentRef"):
+        exp.transform_to_transport([
+            _v10_update_surface(
+                "main", {"id": "r1", "component": "RefOnly", "slot": "existing"}
+            )
+        ])
+
+    @macro(name="Dup")
+    def first(text: str) -> builder_v1_0.Text:
+        return builder_v1_0.Text(text=text)
+
+    @macro(name="Dup")
+    def second(text: str) -> builder_v1_0.Text:
+        return builder_v1_0.Text(text=text)
+
+    with pytest.raises(A2uiValidationError, match="Duplicate macro name 'Dup'"):
+        MacroExpander([first, second])
+
+
+def test_literal_bool_int_enum_coercion_annotated_precedence_and_union_schemas():
+    """Fixes Literal[bool], IntEnum schema+coercion, Annotated>docstring precedence, and non-Dynamic union schemas."""
+
+    class Priority(IntEnum):
+        LOW = 1
+        HIGH = 2
+
+    class Tone(Enum):
+        INFO = "info"
+        WARN = "warn"
+
+    @macro
+    def RichSchemaMacro(
+        flag: Literal[True, False],
+        priority: Priority,
+        tone: Tone,
+        annotated_param: Annotated[str, Field(description="FROM_ANNOTATED")],
+        str_or_binding: str | builder_v1_0.DataBinding,
+        child_or_binding: builder_v1_0.Child | builder_v1_0.DataBinding,
+    ) -> builder_v1_0.Text:
+        """Rich macro.
+
+        Args:
+            annotated_param: FROM_DOCSTRING
+        """
+        assert isinstance(priority, Priority)
+        assert isinstance(tone, Tone)
+        return builder_v1_0.Text(
+            text=f"{flag}:{priority.name}:{tone.value}:{annotated_param}"
+        )
+
+    exp = MacroExpander([RichSchemaMacro], protocol_version="1.0")
+    props = exp.to_catalog().to_json()["components"]["RichSchemaMacro"]["properties"]
+    assert props["flag"] == {"type": "boolean", "enum": [True, False]}
+    assert props["priority"] == {"type": "integer", "enum": [1, 2]}
+    assert props["tone"] == {"type": "string", "enum": ["info", "warn"]}
+    assert props["annotated_param"]["description"] == "FROM_ANNOTATED"
+    assert "oneOf" in props["str_or_binding"]
+    assert {"$ref": "common_types.json#/$defs/DataBinding"} in props["str_or_binding"][
+        "oneOf"
+    ]
+    assert "oneOf" in props["child_or_binding"]
+    assert {"$ref": "common_types.json#/$defs/DataBinding"} in props[
+        "child_or_binding"
+    ]["oneOf"]
+
+    expanded = exp.expand_macro(
+        "RichSchemaMacro",
+        {
+            "flag": True,
+            "priority": 2,
+            "tone": "warn",
+            "annotated_param": "ok",
+            "str_or_binding": {"@path": "/x"},
+            "child_or_binding": "c1",
+        },
+        instance_id="r1",
+    )
+    assert expanded[0]["text"] == "True:HIGH:warn:ok"
+
+    # Reject bool passed for IntEnum (True == 1 in Python)
+    with pytest.raises(ValueError, match="invalid enum value"):
+        exp.expand_macro(
+            "RichSchemaMacro",
+            {
+                "flag": True,
+                "priority": True,
+                "tone": "warn",
+                "annotated_param": "ok",
+                "str_or_binding": "hi",
+                "child_or_binding": "c1",
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_public_macro_expander_inspection_and_single_macro_helpers():
+    """Verifies public macro_names, has_macro, expand_macro, and aexpand_macro APIs."""
+
+    @macro
+    def SyncHello(name: str) -> builder_v1_0.Text:
+        return builder_v1_0.Text(text=f"hi {name}")
+
+    @macro
+    async def AsyncHello(name: str) -> builder_v1_0.Text:
+        await asyncio.sleep(0)
+        return builder_v1_0.Text(text=f"async {name}")
+
+    exp = MacroExpander([SyncHello, AsyncHello])
+    assert exp.macro_names == ("SyncHello", "AsyncHello")
+    assert exp.has_macro("SyncHello")
+    assert not exp.has_macro("Missing")
+
+    sync_out = exp.expand_macro("SyncHello", {"name": "Ada"}, instance_id="s1")
+    assert sync_out == [
+        {"component": "Text", "id": "s1", "text": "hi Ada", "variant": "body"}
+    ]
+
+    async_out = await exp.aexpand_macro(
+        "AsyncHello", {"name": "Grace"}, instance_id="a1"
+    )
+    assert async_out == [
+        {"component": "Text", "id": "a1", "text": "async Grace", "variant": "body"}
+    ]
