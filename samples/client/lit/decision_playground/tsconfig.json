@@ -17,7 +17,7 @@
     "useDefineForClassFields": false,
     "types": [],
 
-    "rootDir": "..",
+    "rootDir": ".",
     "outDir": "dist",
     "tsBuildInfoFile": "dist/.tsbuildinfo",
 

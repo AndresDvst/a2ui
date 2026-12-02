@@ -16,21 +16,24 @@
 
 import {SignalWatcher} from '@lit-labs/signals';
 import {provide} from '@lit/context';
-import {LitElement, html, css, nothing} from 'lit';
+import {LitElement, css, html, nothing} from 'lit';
 import {customElement, state} from 'lit/decorators.js';
-import {A2UIClientTurnResult, PlaygroundTurnTrace} from './types/inspector.js';
-import './ui/inspector.js';
 import {repeat} from 'lit/directives/repeat.js';
 
-// A2UI
+import {Context, basicCatalog} from '@a2ui/lit/v0_9';
+import {renderMarkdown} from '@a2ui/markdown-it';
 import * as v0_9 from '@a2ui/web_core/v0_9';
 import {
   Catalog as V1Catalog,
-  basicCatalog as v1BasicCatalog,
   injectBasicCatalogStyles,
+  basicCatalog as v1BasicCatalog,
 } from '@a2ui/web_core/v1_0';
-import {basicCatalog, Context} from '@a2ui/lit/v0_9';
-import {renderMarkdown} from '@a2ui/markdown-it';
+
+import {A2UIClient} from './client.js';
+import {playgroundConfig} from './configs/playground.js';
+import type {AppConfig} from './configs/types.js';
+import type {A2UIClientTurnResult, PlaygroundTurnTrace} from './types/inspector.js';
+import './ui/inspector.js';
 
 function makeRpcPredicateFunction(name: string, description: string) {
   return {
@@ -76,11 +79,6 @@ const playgroundRpcCatalog = V1Catalog.fromJson({
     ),
   },
 });
-
-// Configuration
-import {A2UIClient} from './client.js';
-import {playgroundConfig} from './configs/playground.js';
-import type {AppConfig} from './configs/types.js';
 
 type MarkdownRendererFn = (value: string, options?: Record<string, unknown>) => Promise<string>;
 
@@ -300,17 +298,6 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
         z-index: 10;
       }
 
-      #hero-img {
-        width: 100%;
-        max-width: 400px;
-        aspect-ratio: 1280/720;
-        height: auto;
-        margin-bottom: var(--bb-grid-size-6);
-        display: block;
-        margin: 0 auto;
-        background: var(--background-image-light) center center / contain no-repeat;
-      }
-
       #surfaces {
         width: 100%;
         max-width: 100svw;
@@ -509,10 +496,6 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
           content: 'light_mode';
           color: var(--n-90);
         }
-
-        #hero-img {
-          background-image: var(--background-image-dark);
-        }
       }
 
       @keyframes spin {
@@ -539,174 +522,6 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
         border: 1px solid var(--e-80);
         padding: 16px;
         border-radius: 8px;
-      }
-
-      .local-mode-header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        background: light-dark(var(--p-95), var(--n-20));
-        border: 1px solid light-dark(var(--p-80), var(--n-30));
-        padding: 12px 20px;
-        border-radius: 16px;
-        margin-bottom: 24px;
-        animation: fadeIn 0.5s ease-out;
-      }
-
-      .local-mode-header .file-info {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-size: 14px;
-        color: light-dark(var(--p-35), var(--n-85));
-      }
-
-      .local-mode-header .clear-btn {
-        background: transparent;
-        border: none;
-        cursor: pointer;
-        color: light-dark(var(--p-30), var(--n-90));
-        display: flex;
-        align-items: center;
-        padding: 4px;
-        border-radius: 50%;
-        transition: background 0.2s;
-
-        &:hover {
-          background: light-dark(var(--p-90), var(--n-30));
-        }
-      }
-
-      .upload-btn {
-        background: transparent;
-        color: var(--p-40);
-        border: 1px solid var(--p-60);
-        border-radius: 50%;
-        width: 48px;
-        height: 48px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        cursor: pointer;
-        transition: all 0.2s;
-        padding: 0;
-
-        &:hover {
-          background: light-dark(var(--p-95), var(--n-20));
-          transform: scale(1.05);
-        }
-      }
-
-      .local-header-section {
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        text-align: center;
-        margin-top: 64px;
-        margin-bottom: 32px;
-        animation: fadeIn 0.8s cubic-bezier(0, 0, 0.3, 1);
-      }
-
-      .local-header-section h1 {
-        margin: 0 0 16px 0;
-        font-size: 36px;
-        font-weight: 700;
-        color: light-dark(var(--p-30), var(--n-90));
-        letter-spacing: -0.5px;
-      }
-
-      .local-header-section p {
-        margin: 0 0 12px 0;
-        max-width: 560px;
-        font-size: 16px;
-        color: light-dark(var(--n-20), var(--n-90));
-        line-height: 1.6;
-      }
-
-      .local-header-section .support-info {
-        font-size: 13px;
-        color: light-dark(var(--n-40), var(--n-70));
-        max-width: 560px;
-        line-height: 1.5;
-        margin: 0;
-      }
-
-      .local-upload-container {
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        text-align: center;
-        padding: 48px;
-        background: light-dark(var(--n-98), var(--n-15));
-        border: 2px dashed light-dark(var(--p-60), var(--n-35));
-        border-radius: 24px;
-        width: 100%;
-        max-width: 560px;
-        margin: 0 auto 64px auto;
-        animation: fadeIn 0.8s cubic-bezier(0, 0, 0.3, 1) 0.2s backwards;
-        gap: 24px;
-      }
-
-      .primary-upload-btn {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        background: var(--p-40);
-        color: var(--n-100);
-        border: none;
-        padding: 12px 24px;
-        border-radius: 32px;
-        font-weight: 500;
-        cursor: pointer;
-        transition: all 0.2s;
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
-        margin-top: 0;
-
-        &:hover {
-          background: var(--p-30);
-          transform: translateY(-2px);
-          box-shadow: 0 6px 16px rgba(0, 0, 0, 0.15);
-        }
-      }
-
-      .samples-section {
-        margin-top: 24px;
-        width: 100%;
-        border-top: 1px solid light-dark(var(--n-90), var(--n-30));
-        padding-top: 20px;
-      }
-
-      .samples-section h3 {
-        font-size: 13px;
-        font-weight: 500;
-        color: light-dark(var(--n-40), var(--n-70));
-        margin: 0 0 12px 0;
-      }
-
-      .samples-grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-        gap: 8px;
-        width: 100%;
-      }
-
-      .sample-btn {
-        background: light-dark(var(--n-95), var(--n-25));
-        color: light-dark(var(--p-30), var(--n-90));
-        border: 1px solid light-dark(var(--n-85), var(--n-35));
-        border-radius: 12px;
-        padding: 8px 12px;
-        font-size: 13px;
-        cursor: pointer;
-        transition: all 0.2s;
-
-        &:hover {
-          background: var(--p-40);
-          color: var(--n-100);
-          border-color: var(--p-40);
-          transform: translateY(-1px);
-        }
       }
 
       .custom-toast {
@@ -852,10 +667,15 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
   }
 
   /**
-   * Removes any adopted config stylesheet when the shell element is disconnected.
+   * Cancels active timers and removes adopted config styles on disconnect.
    */
   override disconnectedCallback() {
     this.#clearPendingRpcTimers();
+    this.#stopLoadingAnimation();
+    if (this._toastTimeout !== undefined) {
+      window.clearTimeout(this._toastTimeout);
+      this._toastTimeout = undefined;
+    }
     this.#removeAdoptedConfigStyles();
     super.disconnectedCallback();
   }
@@ -917,7 +737,7 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
   /**
    * Checks whether the split-screen pipeline inspector is active for the current app.
    *
-   * @return `true` when the active config enables the inspector and local mode is off.
+   * @return `true` when the active config enables the inspector.
    */
   #isInspectorEnabled(): boolean {
     return Boolean(this.config.inspector);
@@ -935,7 +755,12 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
    */
   #resetSession = () => {
     this._sessionGeneration += 1;
+    this._turnSequence += 1;
+    this._activeRequests = 0;
     this.#clearPendingRpcTimers();
+    this.#stopLoadingAnimation();
+    this._requesting = false;
+    this._activeMode = this.config.modeControls?.modes[0] ?? 'cascade';
     this._a2uiClient.resetSession();
     for (const surfaceId of Array.from(this._processor.model.surfacesMap.keys())) {
       this._processor.model.deleteSurface(surfaceId);
@@ -945,7 +770,7 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
   };
 
   /**
-   * Flushes any queued snackbar messages once the shell DOM is first rendered.
+   * Adopts the active config stylesheet once the shell shadow root is first rendered.
    */
   protected override firstUpdated() {
     this.#adoptConfigStyles();
@@ -1045,7 +870,7 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
    * @return The form template, or `nothing` when hidden.
    */
   #maybeRenderForm() {
-    const clearsSurfaces = this.config.clearSurfacesOnResponse ?? false;
+    const clearsSurfaces = this.config.clearSurfacesOnResponse ?? true;
     if ((this._requesting || this._lastMessages.length > 0) && clearsSurfaces) {
       return nothing;
     }
@@ -1134,6 +959,7 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
             html`<button
               type="button"
               class="mode-pill ${this._activeMode === mode ? 'active' : ''}"
+              aria-pressed=${this._activeMode === mode ? 'true' : 'false'}
               data-mode=${mode}
               ?disabled=${this._requesting}
               @click=${() => this.#selectMode(mode)}
@@ -1149,6 +975,7 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
             html`<button
               type="button"
               class="mode-pill ${this._activeBackend === backend ? 'active' : ''}"
+              aria-pressed=${this._activeBackend === backend ? 'true' : 'false'}
               data-backend=${backend}
               ?disabled=${this._requesting}
               @click=${() => this.#selectBackend(backend)}
@@ -1161,9 +988,12 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
   }
 
   async #selectMode(mode: string) {
+    const generation = this._sessionGeneration;
+    this.#clearPendingRpcTimers();
     const previous = this._activeMode;
     this._activeMode = mode;
     const result = await this.#sendAndProcessMessage(`/mode ${mode}`);
+    if (generation !== this._sessionGeneration) return;
     if (
       (result.messages.length === 0 && result.trace === null) ||
       result.trace?.candidates[0]?.error
@@ -1173,9 +1003,12 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
   }
 
   async #selectBackend(backend: string) {
+    const generation = this._sessionGeneration;
+    this.#clearPendingRpcTimers();
     const previous = this._activeBackend;
     this._activeBackend = backend;
     const result = await this.#sendAndProcessMessage(`/backend ${backend}`);
+    if (generation !== this._sessionGeneration) return;
     if (
       (result.messages.length === 0 && result.trace === null) ||
       result.trace?.candidates[0]?.error
@@ -1199,16 +1032,42 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
   }
 
   private _sessionGeneration = 0;
+  private _turnSequence = 0;
+  private _activeRequests = 0;
+  private _rpcEpoch = 0;
   private _rpcTimers = new Map<string, {timer: number; message: unknown}>();
   private _rpcLastSent = new Map<string, number>();
+  private _rpcSequence = new Map<string, number>();
 
-  #clearPendingRpcTimers() {
-    for (const pending of this._rpcTimers.values()) {
-      clearTimeout(pending.timer);
-      this.#settleOutboundRpcError(pending.message, 'CANCELLED', 'Session reset or disconnected.');
+  #clearPendingRpcTimers(surfaceId?: string) {
+    if (surfaceId === undefined) {
+      this._rpcEpoch += 1;
+      for (const pending of this._rpcTimers.values()) {
+        clearTimeout(pending.timer);
+        this.#settleOutboundRpcError(pending.message, 'CANCELLED', 'Cancelled pending RPC call.');
+      }
+      this._rpcTimers.clear();
+      this._rpcLastSent.clear();
+      this._rpcSequence.clear();
+      return;
     }
-    this._rpcTimers.clear();
-    this._rpcLastSent.clear();
+    const prefix = `${surfaceId}:`;
+    for (const [key, pending] of Array.from(this._rpcTimers.entries())) {
+      if (!key.startsWith(prefix)) continue;
+      clearTimeout(pending.timer);
+      this._rpcTimers.delete(key);
+      this.#settleOutboundRpcError(pending.message, 'CANCELLED', 'Surface was removed.');
+    }
+    for (const key of Array.from(this._rpcLastSent.keys())) {
+      if (key.startsWith(prefix)) {
+        this._rpcLastSent.delete(key);
+      }
+    }
+    for (const [key, seq] of Array.from(this._rpcSequence.entries())) {
+      if (key.startsWith(prefix)) {
+        this._rpcSequence.set(key, seq + 1);
+      }
+    }
   }
 
   #settleOutboundRpcError(
@@ -1246,38 +1105,54 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
     return `${surfaceId}:${name}`;
   }
 
-  async #dispatchOutboundRpc(message: unknown) {
+  async #dispatchOutboundRpc(message: unknown, key: string | null = null) {
     const generation = this._sessionGeneration;
+    const rpcEpoch = this._rpcEpoch;
+    let seq: number | null = null;
+    if (key !== null) {
+      seq = (this._rpcSequence.get(key) ?? 0) + 1;
+      this._rpcSequence.set(key, seq);
+    }
     try {
       const result = await this._a2uiClient.sendTurn(
         message,
         this._processor.getRendererCapabilities({versions: ['v0.9', '1.0']}),
         {inspector: Boolean(this.config.inspector)},
       );
-      if (generation !== this._sessionGeneration) return;
+      if (generation !== this._sessionGeneration || rpcEpoch !== this._rpcEpoch) {
+        this.#settleOutboundRpcError(message, 'CANCELLED', 'Cancelled pending RPC call.');
+        return;
+      }
+      if (key !== null && this._rpcSequence.get(key) !== seq) {
+        this.#settleOutboundRpcError(message, 'CANCELLED', 'Superseded by newer RPC call.');
+        return;
+      }
       if (result.trace !== null) {
         this._trace = result.trace;
         this.#syncHeaderControlsFromTrace(result.trace);
       }
-      if (result.messages.length > 0) {
-        const rateLimited = (result.messages as Array<Record<string, unknown>>).some(msg => {
-          const resp = msg['agentFunctionResponse'] as Record<string, unknown> | undefined;
-          const err = resp?.['error'] as Record<string, unknown> | undefined;
-          return err?.['code'] === 'RATE_LIMITED';
-        });
-        if (rateLimited) {
-          this.showToast(
-            'Validation paused (rate limit reached); try again in a few seconds.',
-            'info',
-          );
-        }
-        this._processor.processMessages(
-          result.messages as Parameters<typeof this._processor.processMessages>[0],
+      if (result.messages.length === 0) {
+        this.#settleOutboundRpcError(message, 'EXECUTION_ERROR', 'Agent returned no RPC response.');
+        return;
+      }
+      const rateLimited = (result.messages as Array<Record<string, unknown>>).some(msg => {
+        const resp = msg['agentFunctionResponse'] as Record<string, unknown> | undefined;
+        const err = resp?.['error'] as Record<string, unknown> | undefined;
+        return err?.['code'] === 'RATE_LIMITED';
+      });
+      if (rateLimited) {
+        this.showToast(
+          'Validation paused (rate limit reached); try again in a few seconds.',
+          'info',
         );
       }
+      this._processor.processMessages(
+        result.messages as Parameters<typeof this._processor.processMessages>[0],
+      );
     } catch (err) {
       console.error(err);
-      if (generation !== this._sessionGeneration) return;
+      if (generation !== this._sessionGeneration || rpcEpoch !== this._rpcEpoch) return;
+      if (key !== null && this._rpcSequence.get(key) !== seq) return;
       this.showToast('Validation request failed. Check the agent server connection.', 'error');
       this.#settleOutboundRpcError(message, 'EXECUTION_ERROR', 'RPC transport failed.');
     }
@@ -1286,7 +1161,7 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
   #sendOutboundRpc(message: unknown) {
     const key = this.#rpcDebounceKey(message);
     if (!key) {
-      void this.#dispatchOutboundRpc(message);
+      void this.#dispatchOutboundRpc(message, null);
       return;
     }
     const existing = this._rpcTimers.get(key);
@@ -1300,13 +1175,13 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
     const delayMs = 800;
     if (now - lastSent >= delayMs) {
       this._rpcLastSent.set(key, now);
-      void this.#dispatchOutboundRpc(message);
+      void this.#dispatchOutboundRpc(message, key);
       return;
     }
     const timer = window.setTimeout(() => {
       this._rpcTimers.delete(key);
       this._rpcLastSent.set(key, Date.now());
-      void this.#dispatchOutboundRpc(message);
+      void this.#dispatchOutboundRpc(message, key);
     }, delayMs);
     this._rpcTimers.set(key, {timer, message});
   }
@@ -1333,7 +1208,10 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
             class="quick-action-btn"
             title=${action.title ?? ''}
             ?disabled=${this._requesting}
-            @click=${() => this.#sendAndProcessMessage(action.message)}
+            @click=${() => {
+              this.#clearPendingRpcTimers();
+              return this.#sendAndProcessMessage(action.message);
+            }}
           >
             ${action.label}
           </button>`,
@@ -1345,6 +1223,7 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
    * Starts cycling through `config.loadingText` entries while a request is pending.
    */
   #startLoadingAnimation() {
+    this.#stopLoadingAnimation();
     const loadingText = this.config.loadingText;
     if (loadingText && loadingText.length > 1) {
       this._loadingTextIndex = 0;
@@ -1358,7 +1237,7 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
    * Stops the loading text rotation timer if one is active.
    */
   #stopLoadingAnimation() {
-    if (this._loadingInterval) {
+    if (this._loadingInterval !== undefined) {
       clearInterval(this._loadingInterval);
       this._loadingInterval = undefined;
     }
@@ -1371,26 +1250,32 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
    * @return The turn result containing A2UI wire messages and optional inspector trace.
    */
   async #sendMessage(message: unknown): Promise<A2UIClientTurnResult> {
-    try {
-      this._requesting = true;
+    const generation = this._sessionGeneration;
+    this._activeRequests += 1;
+    this._requesting = true;
+    if (this._activeRequests === 1) {
       this.#startLoadingAnimation();
+    }
+    try {
       // The catalogs that the processor renders, sent with every request.
-      const response = this._a2uiClient.sendTurn(
+      return await this._a2uiClient.sendTurn(
         message,
         this._processor.getRendererCapabilities({versions: ['v0.9', '1.0']}),
         {inspector: Boolean(this.config.inspector)},
       );
-      await response;
-      this._requesting = false;
-      this.#stopLoadingAnimation();
-
-      return response;
     } catch (err) {
       console.error(err);
-      this.showToast('Request failed. Check the agent server connection.', 'error');
+      if (generation === this._sessionGeneration) {
+        this.showToast('Request failed. Check the agent server connection.', 'error');
+      }
     } finally {
-      this._requesting = false;
-      this.#stopLoadingAnimation();
+      if (generation === this._sessionGeneration) {
+        this._activeRequests = Math.max(0, this._activeRequests - 1);
+        if (this._activeRequests === 0) {
+          this._requesting = false;
+          this.#stopLoadingAnimation();
+        }
+      }
     }
 
     return {messages: [], trace: null, contextId: null};
@@ -1447,8 +1332,9 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
    */
   async #sendAndProcessMessage(request: unknown): Promise<A2UIClientTurnResult> {
     const generation = this._sessionGeneration;
+    const turnSeq = ++this._turnSequence;
     const result = await this.#sendMessage(request);
-    if (generation !== this._sessionGeneration) {
+    if (generation !== this._sessionGeneration || turnSeq !== this._turnSequence) {
       return result;
     }
     const messages = result.messages as Parameters<typeof this._processor.processMessages>[0];
@@ -1474,6 +1360,7 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
    * Deletes all surfaces currently stored in the message processor model.
    */
   #deleteAllSurfaces() {
+    this.#clearPendingRpcTimers();
     for (const surfaceId of Array.from(this._processor.model.surfacesMap.keys())) {
       this._processor.model.deleteSurface(surfaceId);
     }
@@ -1579,11 +1466,13 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
     const targetsMain = messages.some(msg => this.#getMessageSurfaceId(msg) === 'main');
 
     if (createsTurnRender && this._processor.model.surfacesMap.has('main')) {
+      this.#clearPendingRpcTimers('main');
       this._processor.model.deleteSurface('main');
     }
 
     for (const surfaceId of Array.from(this._processor.model.surfacesMap.keys())) {
       if (this.#shouldPruneTurnSurface(surfaceId, createsTurnRender, targetsMain)) {
+        this.#clearPendingRpcTimers(surfaceId);
         this._processor.model.deleteSurface(surfaceId);
       }
     }
@@ -1595,6 +1484,7 @@ export class A2UILayoutEditor extends SignalWatcher(LitElement) {
         !deletedInBatch.has(createdId) &&
         this._processor.model.surfacesMap.has(createdId)
       ) {
+        this.#clearPendingRpcTimers(createdId);
         this._processor.model.deleteSurface(createdId);
       }
     }

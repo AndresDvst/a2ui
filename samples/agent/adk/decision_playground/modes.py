@@ -141,3 +141,6 @@ class RenderOutcome:
     shape_signature: str | None = None
     decision_trace: tuple[DecisionRecord, ...] = ()
     surface_components: tuple[Mapping[str, Any], ...] = ()
+    llm_prompt_preview: str | None = None
+    llm_raw_reply: str | None = None
+    llm_retries: int = 0

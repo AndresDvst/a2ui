@@ -103,6 +103,7 @@ _BUNDLED_CALIBRATION_PATH = Path(__file__).with_name("calibration_profiles.json"
 
 _STEP_ZERO_LABELS: tuple[str, ...] = tuple("ABCDEFGHIJ")
 _STEP_ZERO_MAX_CONCURRENCY = 16
+_MAX_LOGIT_MARGIN = 100.0
 _URL_IN_TEXT_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s'\"<>]+")
 
 _BackendT = TypeVar("_BackendT", bound="_AsyncClosable")
@@ -221,6 +222,15 @@ def _fill_missing_logits(
     return {c: logits.get(c, floor) for c in candidates}
 
 
+def _cap_logit_margin(value: float) -> float:
+    """Clamps a logit margin to a finite value capped at `_MAX_LOGIT_MARGIN`."""
+    if math.isnan(value):
+        return 0.0
+    if not math.isfinite(value):
+        return _MAX_LOGIT_MARGIN if value > 0.0 else 0.0
+    return min(_MAX_LOGIT_MARGIN, value)
+
+
 def _softmax_with_margin(
     logits: Mapping[str, float],
     candidates: Sequence[str],
@@ -233,9 +243,9 @@ def _softmax_with_margin(
     full_logits = _fill_missing_logits(logits, candidates)
     z_sorted = sorted(full_logits.values(), reverse=True)
     margin = (
-        ((z_sorted[0] - z_sorted[1]) / temperature)
+        _cap_logit_margin((z_sorted[0] - z_sorted[1]) / temperature)
         if len(z_sorted) >= 2
-        else float("inf")
+        else _MAX_LOGIT_MARGIN
     )
     z_max = z_sorted[0]
     exp_scores = {
@@ -549,12 +559,19 @@ class _HttpClientOwner(_AsyncClosable):
     """
 
     _client: httpx.AsyncClient | None
+    _endpoint_url: str
+    _auth: AuthSpec
     _timeout_seconds: float
     _adc_token: str | None
     _adc_expires_at: float
     _adc_lock: threading.Lock
     _adc_inflight: dict[asyncio.AbstractEventLoop, asyncio.Task[str | None]]
     _inflight_lock: threading.Lock
+
+    @property
+    def endpoint_url(self) -> str:
+        """Sanitized HTTP endpoint URL queried by this backend."""
+        return _sanitize_url(self._endpoint_url)
 
     def _init_http_client(
         self, client: httpx.AsyncClient | None, timeout_seconds: float
@@ -566,6 +583,45 @@ class _HttpClientOwner(_AsyncClosable):
         self._adc_lock = threading.Lock()
         self._adc_inflight = {}
         self._inflight_lock = threading.Lock()
+
+    async def _resolve_auth_token(
+        self, *, timeout_seconds: float | None = None
+    ) -> str | None:
+        """Resolves bearer token string from the configured auth argument."""
+        auth_target = self._auth
+        if auth_target is None:
+            return None
+
+        if auth_target == "adc":
+            return await self._resolve_adc_token(
+                self._endpoint_url, timeout_seconds=timeout_seconds
+            )
+        if callable(auth_target):
+            effective_timeout = self._resolve_timeout(timeout_seconds)
+            try:
+                res = auth_target()
+                if isinstance(res, Awaitable):
+                    res = await asyncio.wait_for(res, timeout=effective_timeout)
+            except asyncio.TimeoutError as exc:
+                raise self._backend_error(
+                    f"timed out resolving auth token after {effective_timeout:g} s",
+                    self._endpoint_url,
+                    exc,
+                ) from exc
+            except Exception as exc:
+                raise self._backend_error(
+                    f"auth callable failed: {_sanitize_error_text(str(exc))}",
+                    self._endpoint_url,
+                    exc,
+                ) from exc
+            if res == "adc":
+                return await self._resolve_adc_token(
+                    self._endpoint_url, timeout_seconds=effective_timeout
+                )
+            token_str = str(res).strip() if res else ""
+            return token_str if token_str else None
+        token_str = str(auth_target).strip()
+        return token_str if token_str else None
 
     backend_kind: str
     model_id: str
@@ -650,6 +706,7 @@ class _HttpClientOwner(_AsyncClosable):
         headers: Any,
         *,
         timeout_seconds: float | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> dict[str, Any]:
         """POSTs `payload` within the deadline and decodes the JSON reply.
 
@@ -661,22 +718,23 @@ class _HttpClientOwner(_AsyncClosable):
                 error, or a body that is not JSON.
         """
         effective_timeout = self._resolve_timeout(timeout_seconds)
-        if self._client is not None:
+        active_client = client if client is not None else self._client
+        if active_client is not None:
             request = _post_json(
                 endpoint_url,
                 payload,
-                client=self._client,
+                client=active_client,
                 timeout_seconds=effective_timeout,
                 headers=headers,
             )
             return await self._guard(
                 request, endpoint_url, timeout_seconds=effective_timeout
             )
-        async with httpx.AsyncClient(timeout=effective_timeout) as client:
+        async with httpx.AsyncClient(timeout=effective_timeout) as owned_client:
             request = _post_json(
                 endpoint_url,
                 payload,
-                client=client,
+                client=owned_client,
                 timeout_seconds=effective_timeout,
                 headers=headers,
             )
@@ -779,11 +837,15 @@ def _probability_margin(probabilities: Mapping[str, float]) -> float:
     """Computes log-ratio margin between the top two probabilities."""
     sorted_probs = sorted(probabilities.values(), reverse=True)
     if len(sorted_probs) < 2:
-        return float("inf") if sorted_probs and sorted_probs[0] > 0.0 else 0.0
+        return _MAX_LOGIT_MARGIN if sorted_probs and sorted_probs[0] > 0.0 else 0.0
     p0, p1 = sorted_probs[0], sorted_probs[1]
     if p0 <= 0.0:
         return 0.0
-    return float("inf") if p1 <= 0.0 else math.log(p0 / p1)
+    return (
+        _MAX_LOGIT_MARGIN
+        if p1 <= 0.0
+        else _cap_logit_margin(math.log(p0) - math.log(p1))
+    )
 
 
 def _apply_calibration(
@@ -801,7 +863,11 @@ def _apply_calibration(
     scaled = DecisionDistribution(
         probabilities=calibration.apply(raw.probabilities),
         calibrated=True,
-        top_logit_margin=None if margin is None else margin / calibration.temperature,
+        top_logit_margin=(
+            None
+            if margin is None
+            else _cap_logit_margin(margin / calibration.temperature)
+        ),
     )
     return answer_from_distribution(question, scaled)
 
@@ -1067,7 +1133,7 @@ def _single_candidate_answer(question: DecisionQuestion) -> DecisionAnswer:
         distribution=DecisionDistribution(
             probabilities=probs,
             calibrated=True,
-            top_logit_margin=float("inf") if probs else 0.0,
+            top_logit_margin=_MAX_LOGIT_MARGIN if probs else 0.0,
         ),
     )
 
@@ -1195,11 +1261,6 @@ class JevDecisionAdapter(_HttpClientOwner):
         self._last_call_latency_ms = val if val > 0.0 else None
 
     @property
-    def endpoint_url(self) -> str:
-        """The HTTP endpoint URL queried by this backend."""
-        return self._endpoint_url
-
-    @property
     def model(self) -> str:
         """The decision model identifier; the same as `model_id`."""
         return self.model_id
@@ -1217,40 +1278,6 @@ class JevDecisionAdapter(_HttpClientOwner):
         return self._wire_format == DecisionWireFormat.GEMINI_DECISIONS.value or (
             self._wire_format == "auto" and path.endswith("/v1beta/decisions")
         )
-
-    async def _resolve_auth_token(
-        self, *, timeout_seconds: float | None = None
-    ) -> str | None:
-        """Resolves bearer token string from the configured auth argument."""
-        auth_target = self._auth
-        if auth_target is None:
-            return None
-
-        if auth_target == "adc":
-            return await self._resolve_adc_token(
-                self._endpoint_url, timeout_seconds=timeout_seconds
-            )
-        if callable(auth_target):
-            effective_timeout = self._resolve_timeout(timeout_seconds)
-            try:
-                res = auth_target()
-                if isinstance(res, Awaitable):
-                    res = await asyncio.wait_for(res, timeout=effective_timeout)
-            except asyncio.TimeoutError as exc:
-                raise self._backend_error(
-                    f"timed out resolving auth token after {effective_timeout:g} s",
-                    self._endpoint_url,
-                    exc,
-                ) from exc
-            except Exception as exc:
-                raise self._backend_error(
-                    f"auth callable failed: {_sanitize_error_text(str(exc))}",
-                    self._endpoint_url,
-                    exc,
-                ) from exc
-            return str(res) if res else None
-        token_str = str(auth_target).strip()
-        return token_str if token_str else None
 
     async def _build_headers(
         self, *, timeout_seconds: float | None = None
@@ -1544,33 +1571,7 @@ class StepZeroLogprobAdapter(_HttpClientOwner):
         self, *, timeout_seconds: float | None = None
     ) -> dict[str, str] | None:
         """Builds optional Bearer authorization headers."""
-        if self._auth is None:
-            return None
-        if callable(self._auth):
-            effective_timeout = self._resolve_timeout(timeout_seconds)
-            try:
-                raw = self._auth()
-                if isinstance(raw, Awaitable):
-                    raw = await asyncio.wait_for(raw, timeout=effective_timeout)
-            except asyncio.TimeoutError as exc:
-                raise self._backend_error(
-                    f"timed out resolving auth token after {effective_timeout:g} s",
-                    self._endpoint_url,
-                    exc,
-                ) from exc
-            except Exception as exc:
-                raise self._backend_error(
-                    f"auth callable failed: {_sanitize_error_text(str(exc))}",
-                    self._endpoint_url,
-                    exc,
-                ) from exc
-        else:
-            raw = self._auth
-        if raw == "adc":
-            raw = await self._resolve_adc_token(
-                self._endpoint_url, timeout_seconds=timeout_seconds
-            )
-        token = str(raw).strip() if raw else ""
+        token = await self._resolve_auth_token(timeout_seconds=timeout_seconds)
         return {"Authorization": f"Bearer {token}"} if token else None
 
     def _completion_payload(self, prompt: str, num_logprobs: int) -> dict[str, Any]:
@@ -1610,6 +1611,7 @@ class StepZeroLogprobAdapter(_HttpClientOwner):
         *,
         state_text: str | None = None,
         timeout_seconds: float | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> DecisionAnswer:
         """Scores one question from step-0 logprobs over ``A``-``J`` labels."""
         candidates = question.candidates()
@@ -1636,6 +1638,7 @@ class StepZeroLogprobAdapter(_HttpClientOwner):
             self._completion_payload(prompt, num_logprobs),
             headers,
             timeout_seconds=timeout_seconds,
+            client=client,
         )
         top_logprobs = _extract_top_logprobs(data)
         if top_logprobs is None:
@@ -1697,32 +1700,41 @@ class StepZeroLogprobAdapter(_HttpClientOwner):
             state_text = f"{base}\n{extra_text}".strip()
         semaphore = asyncio.Semaphore(_STEP_ZERO_MAX_CONCURRENCY)
 
-        async def _bounded_score(question: DecisionQuestion) -> DecisionAnswer:
-            async with semaphore:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
-                    raise self._backend_error(
-                        f"timed out after {effective_timeout:g} s",
-                        self._endpoint_url,
-                        asyncio.TimeoutError(),
+        async def _run_batch(
+            batch_client: httpx.AsyncClient | None,
+        ) -> tuple[DecisionAnswer, ...]:
+            async def _bounded_score(question: DecisionQuestion) -> DecisionAnswer:
+                async with semaphore:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise self._backend_error(
+                            f"timed out after {effective_timeout:g} s",
+                            self._endpoint_url,
+                            asyncio.TimeoutError(),
+                        )
+                    return await self._score_question(
+                        question,
+                        batch.shared_context,
+                        headers,
+                        state_text=state_text,
+                        timeout_seconds=remaining,
+                        client=batch_client,
                     )
-                return await self._score_question(
-                    question,
-                    batch.shared_context,
-                    headers,
-                    state_text=state_text,
-                    timeout_seconds=remaining,
-                )
 
-        tasks = [asyncio.create_task(_bounded_score(q)) for q in batch.questions]
-        try:
-            return tuple(await asyncio.gather(*tasks))
-        except BaseException:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+            tasks = [asyncio.create_task(_bounded_score(q)) for q in batch.questions]
+            try:
+                return tuple(await asyncio.gather(*tasks))
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+
+        if self._client is not None:
+            return await _run_batch(self._client)
+        async with httpx.AsyncClient(timeout=effective_timeout) as batch_client:
+            return await _run_batch(batch_client)
 
     async def __call__(self, batch: DecisionBatch) -> tuple[DecisionAnswer, ...]:
         return await self.answer(batch)
@@ -1954,14 +1966,28 @@ def create_decision_model(
         vendor_key = os.environ.get("JEV_API_KEY") or os.environ.get("TYPESAFE_API_KEY")
     else:
         vendor_key = None
+    env_kind = _normalize_backend_kind(os.environ.get("A2UI_DECISION_BACKEND"))
+    same_family = env_kind in ("jev", "systemone") and normalized in (
+        "jev",
+        "systemone",
+    )
+    allow_generic_env = kind is None or env_kind == normalized or same_family
     settings = _BackendSettings(
         kind=normalized,
-        url=endpoint_url or os.environ.get("A2UI_DECISION_URL"),
-        model=model or os.environ.get("A2UI_DECISION_MODEL"),
+        url=endpoint_url
+        or (os.environ.get("A2UI_DECISION_URL") if allow_generic_env else None),
+        model=model
+        or (os.environ.get("A2UI_DECISION_MODEL") if allow_generic_env else None),
         auth=(
             auth
-            or os.environ.get("A2UI_DECISION_AUTH")
-            or os.environ.get("A2UI_DECISION_TOKEN")
+            or (
+                (
+                    os.environ.get("A2UI_DECISION_AUTH")
+                    or os.environ.get("A2UI_DECISION_TOKEN")
+                )
+                if allow_generic_env
+                else None
+            )
         ),
         vendor_key=vendor_key,
         calibration=calibration,

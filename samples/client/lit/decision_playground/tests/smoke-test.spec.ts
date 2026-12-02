@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {describe, it, test, expect, beforeEach, afterEach} from 'vitest';
+import {describe, it, test, expect, beforeEach, afterEach, vi} from 'vitest';
 import {basicCatalog} from '@a2ui/lit/v0_9';
 import type {A2UILayoutEditor} from '../app.js';
 import {playgroundConfig} from '../configs/playground.js';
 import {playgroundThemeSheet} from '../theme/playground-theme.js';
+import type {PlaygroundMode, PlaygroundTurnTrace} from '../types/inspector.js';
 
 /**
  * Smoke test to ensure that the Vite dev server compilation pipeline correctly
@@ -30,6 +31,79 @@ import {playgroundThemeSheet} from '../theme/playground-theme.js';
  * to prevent sporadic/flaky test timeouts.
  */
 const VITE_COMPILE_TIMEOUT = 30000;
+
+function makeSmokeTrace(
+  query: string,
+  mode: PlaygroundMode,
+  backend: string,
+  modelId: string,
+  options?: {stage1Source?: 'direct_tool' | 'pasted_json'; includeDecisionInput?: boolean},
+): PlaygroundTurnTrace {
+  return {
+    schemaVersion: 1,
+    turn: 1,
+    query,
+    activeMode: mode,
+    compare: false,
+    stage1: {
+      source: options?.stage1Source ?? 'direct_tool',
+      model: 'playground',
+      llmCalls: 0,
+      latencyMs: 1,
+      promptTokens: 0,
+      outputTokens: 0,
+      rawText: null,
+      toolName: null,
+      toolArgs: null,
+      block: null,
+      error: null,
+    },
+    candidates: [
+      {
+        mode,
+        surfaceId: 'main',
+        ok: true,
+        error: null,
+        metrics: {
+          backend,
+          modelId,
+          llmCalls: 0,
+          decisionLatencyMs: 1,
+          totalLatencyMs: 1,
+          decisionCalls: 0,
+          promptTokens: 0,
+          outputTokens: 0,
+          cacheHit: false,
+        },
+        decisionInput: options?.includeDecisionInput
+          ? {
+              backendKind: backend,
+              modelId,
+              endpointUrl: null,
+              wireFormat: backend === 'gemini' ? 'gemini_decisions' : 'in_process',
+              decisionCalls: 0,
+              cacheHit: false,
+              shapeSignature: null,
+              contextJson: '{}',
+              questionCount: 0,
+              questions: [],
+              wireRequest: null,
+            }
+          : null,
+        decisionOutput: null,
+        llmStage2: null,
+        wireOutput: {
+          surfaceId: 'main',
+          operation: 'create_surface',
+          messageCount: 0,
+          messageKinds: [],
+          messages: [],
+          decompiledExpress: '',
+        },
+      },
+    ],
+  };
+}
 
 test(
   'a2ui-shell compiles and registers without syntax errors',
@@ -86,14 +160,61 @@ describe('a2ui-shell layout and inspector integration', () => {
     expect(el.hasAttribute('inspector-collapsed')).toBe(false);
     expect(el.shadowRoot?.querySelector('.inspector-drawer-toggle')).toBeNull();
     const reopened = el.shadowRoot?.querySelector('playground-inspector') as
-      | (HTMLElement & {trace: unknown})
+      | (HTMLElement & {trace: PlaygroundTurnTrace | null})
       | null;
     expect(reopened).not.toBeNull();
+
+    // Seed non-default mode, non-null trace, active surface, and contextId before reset.
+    const internal = el as unknown as {
+      _activeMode: string;
+      _trace: PlaygroundTurnTrace | null;
+      _processor: {
+        processMessages: (msgs: unknown[]) => void;
+        model: {surfacesMap: Map<string, unknown>};
+      };
+      _a2uiClient: {
+        resetSession: () => void;
+        contextId: string | null;
+      };
+    };
+    const resetSpy = vi.spyOn(internal._a2uiClient, 'resetSession');
+    internal._activeMode = 'binder';
+    internal._processor.processMessages([
+      {version: 'v0.9', createSurface: {surfaceId: 'main', catalogId: basicCatalog.id}},
+    ]);
+    internal._trace = {
+      schemaVersion: 1,
+      turn: 1,
+      query: 'test',
+      compare: false,
+      activeMode: 'binder',
+      stage1: {
+        source: 'direct_tool',
+        model: null,
+        llmCalls: 0,
+        latencyMs: 1,
+        promptTokens: 0,
+        outputTokens: 0,
+        rawText: null,
+        toolName: null,
+        toolArgs: null,
+        block: null,
+        error: null,
+      },
+      candidates: [],
+    };
+    await el.updateComplete;
+    expect(reopened!.trace).not.toBeNull();
+    expect(internal._processor.model.surfacesMap.size).toBe(1);
 
     // Dispatch reset-session event
     reopened!.dispatchEvent(new CustomEvent('reset-session', {bubbles: true, composed: true}));
     await el.updateComplete;
+    expect(resetSpy).toHaveBeenCalledTimes(1);
     expect(reopened!.trace).toBeNull();
+    expect(internal._activeMode).toBe('cascade');
+    expect(internal._processor.model.surfacesMap.size).toBe(0);
+    expect(internal._a2uiClient.contextId).toBeNull();
   });
 
   it('omits <playground-inspector> when inspector is disabled in config', async () => {
@@ -109,7 +230,6 @@ describe('a2ui-shell layout and inspector integration', () => {
 
   it('prunes main surface when switching to turn-* render surfaces but preserves main on status cards', async () => {
     await import('../app.js');
-    window.history.replaceState({}, '', '/?app=playground');
     const el = document.createElement('a2ui-shell') as A2UILayoutEditor;
     document.body.appendChild(el);
     await el.updateComplete;
@@ -167,7 +287,6 @@ describe('a2ui-shell layout and inspector integration', () => {
 
   it('preserves active turn-* render surfaces on slash-command status and empty batches', async () => {
     await import('../app.js');
-    window.history.replaceState({}, '', '/?app=playground');
     const el = document.createElement('a2ui-shell') as A2UILayoutEditor;
     document.body.appendChild(el);
     await el.updateComplete;
@@ -263,7 +382,6 @@ describe('a2ui-shell layout and inspector integration', () => {
 
   it('renders header mode/backend pills and syncs active state from trace', async () => {
     await import('../app.js');
-    window.history.replaceState({}, '', '/?app=playground');
     const el = document.createElement('a2ui-shell') as A2UILayoutEditor;
     document.body.appendChild(el);
     await el.updateComplete;
@@ -271,49 +389,16 @@ describe('a2ui-shell layout and inspector integration', () => {
     const sentPayloads: unknown[] = [];
     const internal = el as unknown as {
       _a2uiClient: {
-        sendTurn: (message: unknown) => Promise<{messages: unknown[]; trace?: unknown}>;
+        sendTurn: (message: unknown) => Promise<{messages: unknown[]; trace?: PlaygroundTurnTrace}>;
       };
     };
     internal._a2uiClient.sendTurn = async (message: unknown) => {
       sentPayloads.push(message);
       return {
         messages: [],
-        trace: {
-          schemaVersion: 1,
-          turn: 1,
-          query: '/mode binder',
-          activeMode: 'binder',
-          compare: false,
-          stage1: {
-            source: 'direct_tool',
-            model: 'playground',
-            latencyMs: 1,
-            promptTokens: 0,
-            outputTokens: 0,
-          },
-          candidates: [
-            {
-              mode: 'binder',
-              ok: true,
-              metrics: {
-                backend: 'gemini',
-                modelId: 'gemini-decision-1',
-                llmCalls: 0,
-                decisionMs: 0,
-                totalMs: 1,
-                promptTokens: 0,
-                outputTokens: 0,
-              },
-              decisionInput: {
-                backendKind: 'gemini',
-                modelId: 'gemini-decision-1',
-                wireFormat: 'gemini',
-                cacheHit: false,
-                questions: [],
-              },
-            },
-          ],
-        },
+        trace: makeSmokeTrace('/mode binder', 'binder', 'gemini', 'gemini-decision-1', {
+          includeDecisionInput: true,
+        }),
       };
     };
 
@@ -329,45 +414,12 @@ describe('a2ui-shell layout and inspector integration', () => {
     expect(rpcBtn).not.toBeNull();
     internal._a2uiClient.sendTurn = async (message: unknown) => {
       sentPayloads.push(message);
-      const mode = String(message).split(' ')[1] ?? 'cascade';
+      const mode = (String(message).split(' ')[1] ?? 'cascade') as PlaygroundMode;
       return {
         messages: [],
-        trace: {
-          schemaVersion: 1,
-          turn: 1,
-          query: String(message),
-          activeMode: mode,
-          compare: false,
-          stage1: {
-            source: 'direct_tool',
-            model: 'playground',
-            latencyMs: 1,
-            promptTokens: 0,
-            outputTokens: 0,
-          },
-          candidates: [
-            {
-              mode,
-              ok: true,
-              metrics: {
-                backend: 'gemini',
-                modelId: 'gemini-decision-1',
-                llmCalls: 0,
-                decisionMs: 0,
-                totalMs: 1,
-                promptTokens: 0,
-                outputTokens: 0,
-              },
-              decisionInput: {
-                backendKind: 'gemini',
-                modelId: 'gemini-decision-1',
-                wireFormat: 'gemini',
-                cacheHit: false,
-                questions: [],
-              },
-            },
-          ],
-        },
+        trace: makeSmokeTrace(String(message), mode, 'gemini', 'gemini-decision-1', {
+          includeDecisionInput: true,
+        }),
       };
     };
     rpcBtn!.click();
@@ -386,17 +438,18 @@ describe('a2ui-shell layout and inspector integration', () => {
 
     expect(sentPayloads).toEqual(['/mode rpc', '/mode binder']);
     expect(binderBtn!.classList.contains('active')).toBe(true);
+    expect(binderBtn!.getAttribute('aria-pressed')).toBe('true');
     const explainerAfter = el.shadowRoot?.querySelector('[data-testid="mode-explainer"]');
     expect(explainerAfter?.textContent).toContain('Binder Mode');
 
     const geminiBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('[data-backend="gemini"]');
     expect(geminiBtn).not.toBeNull();
     expect(geminiBtn!.classList.contains('active')).toBe(true);
+    expect(geminiBtn!.getAttribute('aria-pressed')).toBe('true');
   });
 
-  it('forwards outbound callAgentFunction via sendTurn without pruning surfaces', async () => {
+  it('forwards outbound callAgentFunction via sendTurn and cancels pending debounced RPC on mode switch', async () => {
     await import('../app.js');
-    window.history.replaceState({}, '', '/?app=playground');
     const el = document.createElement('a2ui-shell') as A2UILayoutEditor;
     document.body.appendChild(el);
     await el.updateComplete;
@@ -408,7 +461,7 @@ describe('a2ui-shell layout and inspector integration', () => {
         model: {surfacesMap: Map<string, unknown>};
       };
       _a2uiClient: {
-        sendTurn: (message: unknown) => Promise<{messages: unknown[]; trace?: unknown}>;
+        sendTurn: (message: unknown) => Promise<{messages: unknown[]; trace?: PlaygroundTurnTrace}>;
       };
     };
 
@@ -432,35 +485,9 @@ describe('a2ui-shell layout and inspector integration', () => {
             },
           },
         ],
-        trace: {
-          schemaVersion: 1,
-          turn: 2,
-          query: 'callAgentFunction',
-          activeMode: 'rpc',
-          compare: false,
-          stage1: {
-            source: 'pasted_json',
-            model: 'playground',
-            latencyMs: 1,
-            promptTokens: 0,
-            outputTokens: 0,
-          },
-          candidates: [
-            {
-              mode: 'rpc',
-              ok: true,
-              metrics: {
-                backend: 'mock',
-                modelId: 'playground-mock',
-                llmCalls: 0,
-                decisionMs: 1,
-                totalMs: 1,
-                promptTokens: 0,
-                outputTokens: 0,
-              },
-            },
-          ],
-        },
+        trace: makeSmokeTrace('callAgentFunction', 'rpc', 'mock', 'playground-mock', {
+          stage1Source: 'pasted_json',
+        }),
       };
     };
 
@@ -470,9 +497,21 @@ describe('a2ui-shell layout and inspector integration', () => {
         functionCallId: 'call-1',
         surfaceId: 'main',
         callFunction: {
-          '@call': 'is_bug_report_complete',
+          '@call': 'is_specific_bug_report',
           catalogId: 'https://a2ui.org/samples/decision_playground/rpc/v1',
           args: {value: 'Crash'},
+        },
+      },
+    };
+    const debouncedEnvelope = {
+      version: '1.0',
+      callAgentFunction: {
+        functionCallId: 'call-debounced-2',
+        surfaceId: 'main',
+        callFunction: {
+          '@call': 'is_specific_bug_report',
+          catalogId: 'https://a2ui.org/samples/decision_playground/rpc/v1',
+          args: {value: 'Second edit'},
         },
       },
     };
@@ -487,6 +526,19 @@ describe('a2ui-shell layout and inspector integration', () => {
     await el.updateComplete;
     expect(sentPayloads).toEqual([callEnvelope]);
     expect(Array.from(internal._processor.model.surfacesMap.keys())).toEqual(['main']);
+
+    // Queue a debounced RPC call, then switch mode before the 800 ms timer fires.
+    vi.useFakeTimers();
+    try {
+      outboundListener!(debouncedEnvelope);
+      const binderBtn = el.shadowRoot?.querySelector<HTMLButtonElement>('[data-mode="binder"]');
+      binderBtn!.click();
+      vi.advanceTimersByTime(1000);
+    } finally {
+      vi.useRealTimers();
+    }
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(sentPayloads).not.toContainEqual(debouncedEnvelope);
   });
 
   it('shows gated presets in gated mode and macro example only in binder mode', () => {
